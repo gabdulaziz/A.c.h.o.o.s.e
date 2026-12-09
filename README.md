@@ -9,8 +9,11 @@ and a benchmark to choose the best small model for your laptop.
 
 * **Reading is automatic.** Achoose may look at the time, list folders and read text files
   inside the folders you allow (your home folder by default).
-* **Changing things always asks you first.** Saving, sending, deleting, installing or running
-  anything waits for you to type `y`. If you press Enter or anything else, nothing happens.
+* **Harmless actions are automatic.** Opening an app, a file, a folder or a website, locking the
+  screen and sleep happen when you ask.
+* **Changing things always asks you first.** Saving, sending, deleting, shutting down, restarting,
+  installing or running anything waits for you to type `y` (or say "yes" in voice mode). If you press
+  Enter or anything else, nothing happens.
 
 ## How it is built
 
@@ -22,6 +25,7 @@ achoose/
   tools/        things Achoose can do
     base.py       what a tool is, and its risk level (READ or CHANGE)
     builtin.py    time, list folder, read file, save note
+    computer.py   open/close apps, open files/websites, move to Trash, lock, sleep, shut down, restart
     memory_tool.py  search_my_files (search inside indexed folders)
   memory/       private search index over folders you choose
     extract.py    text out of txt/code/html/pdf/docx/pptx, cut into pieces
@@ -133,6 +137,48 @@ mkdir -p ~/Achoose/wake_words && mv ~/Downloads/hey_achoose.onnx ~/Achoose/wake_
 
 Every `.onnx` file in `~/Achoose/wake_words/` is used automatically, and "Hey Jarvis" keeps working as a backup.
 Run `--voice-check` to see the scores for each wake word.
+
+## Controlling the computer
+
+Things you can ask (typed or spoken):
+
+| Ask | What happens | Asks first? |
+|---|---|---|
+| "Open VS Code", "open Firefox" | Starts the app from your app menu's list | no |
+| "Open a new terminal window" | Uses the app's own "New Window" | no |
+| "Open my Downloads folder", "open the Alparslan folder", "open youtube.com" | Opens it like a double-click / in your browser (a folder name is enough) | no |
+| "How many videos are in the Alparslan folder?" | Lists/counts what is inside (videos, pictures, music, documents, or a type like pdf) | no |
+| "Close VS Code", "close my Downloads folder" | Asks the app to quit (all its windows; folders are Files windows) | **yes** |
+| "Delete Alparslan", "delete ~/Downloads/old.zip" | Finds it by name in your home folder (close spelling is fine; asks which one if there are several) and moves it to the **Trash** (restore it from the Files app) | **yes** |
+| "Shut down" / "Restart" | Turns off / restarts after 5 seconds. Save your work first | **yes** |
+| "Lock my screen" / "Go to sleep" | Locks the screen / suspends | no |
+
+Achoose never runs a command the brain made up: apps are started only from the installed app list,
+files only go to the Trash (never deleted for good), and only inside your home folder. Your main folders
+(Documents, Downloads, ...), hidden settings folders and Achoose's own folders are refused.
+
+### When Achoose mishears you
+
+* Voice mode tells the speech model the names of your apps and folders (setting `stt_hints`), so an
+  accent or a slip is more likely to come out as a real name.
+* If a name is close but not exact ("Teratra"), Achoose asks **"Did you mean Terminal, sir?"** instead of
+  giving up. Say yes and it carries on; deleting still asks "Shall I?" afterwards.
+
+### Compare speech models on your voice
+
+```bash
+.venv/bin/python -m achoose --hear-test en --hear-model base.en    # the default: fast
+.venv/bin/python -m achoose --hear-test en --hear-model small.en   # hears accents better, ~2-3x slower
+```
+If small.en is clearly better for you, put `stt_model = "small.en"` in `~/.config/achoose/config.toml`.
+
+### Other languages (test only)
+
+```bash
+.venv/bin/python -m achoose --hear-test ru     # Russian; tg = Tajik, auto = it guesses
+.venv/bin/python -m achoose --hear-test tg --hear-model small   # bigger, slower, better
+```
+Shows what a multilingual speech model heard and how long it took. Nothing in your settings changes.
 
 ## Chat commands
 

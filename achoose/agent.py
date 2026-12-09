@@ -1,7 +1,8 @@
 """The thinking loop: question -> brain -> tools -> brain -> answer.
 
 The confirmation gate lives here. Every tool marked Risk.CHANGE goes through
-`confirm` before it runs, and nothing else can skip that check.
+`confirm` before it runs, and nothing else can skip that check. READ and ACT
+(harmless, like opening an app) tools run on their own.
 """
 
 from __future__ import annotations
@@ -11,10 +12,12 @@ from datetime import datetime
 from typing import Any, Callable
 
 from .brain import Brain, BrainStats, Message, ToolCall
-from .tools import Risk, Tool, ToolError, ToolRegistry
+from .tools import Risk, Tool, ToolError, ToolRegistry, Unsure
 
 # Asked before any CHANGE tool runs. Return True only if the user said yes.
 ConfirmFn = Callable[[Tool, dict[str, Any]], bool]
+# Asks the user a plain yes/no question ("Did you mean Terminal?").
+AskFn = Callable[[str], bool]
 # Told about every tool step, so the screen can show what is happening.
 ToolEventFn = Callable[[str, dict[str, Any], str], None]
 
@@ -30,7 +33,8 @@ Today is {today}."""
 MEMORY_PROMPT = """
 You CAN search the user's own documents and notes ({folders}) with search_my_files.
 For any question about the user's own files, notes, school work, projects or past work, call search_my_files first.
-To count or list ALL files of some kind ("how many labs", "all my PDFs about X"), use find_my_files instead.
+To count or list ALL documents of some kind ("how many labs", "all my PDFs about X"), use find_my_files instead.
+To see or count what is inside one folder (videos, pictures, anything), use list_folder with the folder's name.
 Answer from what it finds in 2 to 3 plain sentences (no headings or lists) and name the file. Give details only if the user asks.
 Never say you cannot access the user's files."""
 
@@ -40,6 +44,13 @@ NO_ACCESS = re.compile(
     r"(access|see|view|read|browse|look)",
     re.IGNORECASE,
 )
+
+
+COMPUTER_PROMPT = """
+You can also control this computer: open and close apps, open files, folders and websites, delete (move to the Trash), lock, sleep, shut down or restart.
+When the user asks for one of these, call the tool at once. The user is asked to confirm risky steps automatically, so never ask "are you sure" yourself.
+To open a folder or file, call open_file_or_website with its path or just its name (e.g. Downloads); never open the Files app for that.
+To delete, call move_to_trash with the full path or just the name the user said. Only to close open folders, close the app "Files"."""
 
 
 VOICE_PROMPT = """
@@ -68,8 +79,52 @@ TIME_QUESTION = re.compile(
 )
 
 
-def build_system_prompt(memory_folders: str = "", call_user: str = "", voice: bool = False) -> str:
+# "Open my Downloads folder", "open the Alparslan folder": opened straight away,
+# without the brain (it sometimes opened the Files app instead, and this is faster).
+OPEN_FOLDER = re.compile(
+    r"^\W*(?:(?:hey|hi|ok|okay|so|please|achoose|jarvis|can you|could you|would you)\W+)*"
+    r"open\s+(?:up\s+)?(?:my\s+|the\s+|a\s+)?(?P<name>[\w .'-]+?)\s+(?:folder|directory)"
+    r"(?:\s+(?:in|inside|from)\s+(?:my\s+|the\s+)?[\w .'-]+?\s+(?:folder|directory))?"
+    r"(?:\s+(?:please|for me|sir))*\W*$",
+    re.IGNORECASE,
+)
+# "How many videos are inside the Alparslan folder (inside the Downloads folder)?",
+# "What's in my Downloads folder?": answered by looking in the folder, without the brain.
+FOLDER_QUESTION = re.compile(
+    r"^\W*(?:(?:hey|hi|ok|okay|so|please|achoose|jarvis|tell me|can you tell me|could you tell me|"
+    r"can you|could you|show me)\W+)*"
+    r"(?:(?P<count>how many)|what(?:'s| is| are)?|which|list|show(?: me)?|count)\s+"
+    r"(?P<what>.*?)\s*(?:(?:are|is|do i have|there|have i got|i have)\s+)*"
+    r"(?:(?:found|stored|saved|kept)\s+)?(?:in|inside|within)\s+(?:my\s+|the\s+)?(?P<name>[\w .'-]+?)\s+(?:folder|directory)"
+    r"(?:\s+(?:(?:that|which)\s+is\s+|located\s+|that's\s+)?(?:in|inside|from|under)\s+(?:my\s+|the\s+)?[\w .'-]+?\s+(?:folder|directory))?"
+    r"(?:\s+(?:please|sir))*\W*$",
+    re.IGNORECASE,
+)
+KIND_WORDS = (
+    "videos", "video", "movies", "films", "pictures", "picture", "photos", "images", "pics", "music", "songs",
+    "audio", "documents", "docs", "pdfs", "pdf", "archives", "zips", "folders", "files",
+)
+
+
+def folder_question(text: str) -> dict | None:
+    """Arguments for list_folder if the text asks what is inside a folder."""
+    m = FOLDER_QUESTION.search(text.strip())
+    if not m:
+        return None
+    words = re.findall(r"[a-z]+", (m.group("what") or "").lower())
+    kind = next((w for w in words if w in KIND_WORDS), "")
+    kind = {"pdfs": "pdf", "zips": "archives"}.get(kind, kind)
+    if m.group("count") and not kind:
+        kind = "files" if "file" in " ".join(words) else ""
+    return {"path": m.group("name").strip(), "only": kind, "_count": bool(m.group("count"))}
+
+
+def build_system_prompt(
+    memory_folders: str = "", call_user: str = "", voice: bool = False, computer: bool = False
+) -> str:
     extra = MEMORY_PROMPT.format(folders=memory_folders) if memory_folders else ""
+    if computer:
+        extra += COMPUTER_PROMPT
     if call_user:
         extra += f"\nYou have the calm, polite, formal manner of a British butler. Address the user as '{call_user}' now and then. Never invent facts, times, places or offers: say only what you know or what a tool returned."
     if voice:
@@ -117,6 +172,7 @@ class Agent:
         max_tool_rounds: int = 5,
         memory_folders: str = "",
         call_user: str = "",
+        ask: AskFn | None = None,
     ) -> None:
         """memory_folders: e.g. "~/Documents, ~/Downloads" when search_my_files is available."""
         self.brain = brain
@@ -127,6 +183,7 @@ class Agent:
         self.max_tool_rounds = max_tool_rounds
         self.memory_folders = memory_folders
         self.call_user = call_user
+        self.ask_user = ask or (lambda question: False)
         self.voice = False  # set True in voice mode: answers are spoken
         self.history: list[Message] = []
         self.last_stats: list[BrainStats] = []
@@ -147,6 +204,27 @@ class Agent:
                 on_text(answer)
             self.history.append(Message("assistant", answer))
             return answer
+        folder = OPEN_FOLDER.search(text.strip())
+        if folder and self.tools.get("open_file_or_website"):
+            call = ToolCall("open_file_or_website", {"target": folder.group("name").strip() + " folder"})
+            self.history.append(Message("assistant", "", tool_calls=[call]))
+            result, ok = self._run_tool(call)
+            self.history.append(Message("tool", result, tool_name=call.name))
+            if ok:
+                self.history.append(Message("assistant", "(The result above was shown to the user.)"))
+                return result
+            # Not found: the brain sees what went wrong and answers.
+        look = folder_question(text) if self.tools.get("list_folder") else None
+        if look and not folder:
+            count_only = look.pop("_count")
+            call = ToolCall("list_folder", look)
+            self.history.append(Message("assistant", "", tool_calls=[call]))
+            result, ok = self._run_tool(call)
+            self.history.append(Message("tool", result, tool_name=call.name))
+            if ok:
+                self.history.append(Message("assistant", "(The result above was shown to the user.)"))
+                # "How many ...?" gets just the number, not the whole list.
+                return result.splitlines()[0] if count_only and look["only"] else result
         if TIME_QUESTION.search(text) and self.tools.get("get_current_time"):
             call = ToolCall("get_current_time", {})
             self.history.append(Message("assistant", "", tool_calls=[call]))
@@ -193,18 +271,27 @@ class Agent:
 
     # ---- internals ----------------------------------------------------
 
-    def _run_tool(self, call: ToolCall) -> tuple[str, bool]:
+    def _run_tool(self, call: ToolCall, guessed: bool = False) -> tuple[str, bool]:
         """Run one tool through the safety gate. Returns (result, worked)."""
         ok = False
         tool = self.tools.get(call.name)
         if tool is None:
             result = f"Error: there is no tool called '{call.name}'."
-        elif tool.risk is not Risk.READ and not self.confirm(tool, call.arguments):
-            result = "The user declined this action. It was NOT done."
         else:
             try:
-                result = tool.run(**call.arguments)
-                ok = True
+                if tool.check:
+                    tool.check(**call.arguments)
+                if tool.risk.asks_first and not self.confirm(tool, call.arguments):
+                    result = "The user declined this action. It was NOT done."
+                else:
+                    result = tool.run(**call.arguments)
+                    ok = True
+            except Unsure as unsure:
+                # Close but not exact (an accent or a mis-heard word): ask, don't fail.
+                if not guessed and self.ask_user(unsure.question):
+                    better = {**call.arguments, **unsure.arguments}  # keep the other choices (e.g. "videos")
+                    return self._run_tool(ToolCall(call.name, better), guessed=True)
+                result = f"Error: {unsure} The user said no, that is not what they meant."
             except ToolError as err:
                 result = f"Error: {err}"
             except TypeError as err:  # wrong or missing arguments from the model
@@ -216,7 +303,8 @@ class Agent:
         return result, ok
 
     def _messages(self) -> list[Message]:
-        system = build_system_prompt(self.memory_folders, self.call_user, self.voice)
+        computer = self.tools.get("open_app") is not None
+        system = build_system_prompt(self.memory_folders, self.call_user, self.voice, computer)
         return [Message("system", system), *self.history]
 
     def _trim_history(self) -> None:

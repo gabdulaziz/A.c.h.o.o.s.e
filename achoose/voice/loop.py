@@ -30,27 +30,68 @@ def run_voice(
     """
     sir = f", {call_user}" if call_user else ""
 
+    room = {"noise": None}  # background noise, measured while you are quiet
+
+    def remember_noise(level: float) -> None:
+        room["noise"] = level
+
     def listen() -> str:
         frames = mic.frames()
         try:
-            audio = record_until_silence(frames)
+            # After the first time, the room's noise is already known, so a
+            # request that starts right at the beep is not mistaken for noise.
+            audio = record_until_silence(
+                frames, noise_level=room["noise"], on_noise=remember_noise,
+                skip_seconds=0.16 if room["noise"] is not None else 0.0,
+            )
         finally:
             frames.close()  # microphone off while Achoose thinks and talks
         return ears.transcribe(audio)
 
+    def listen_for_answer() -> str:
+        """A short yes/no. People answer the moment the question ends, so the
+        room is not measured again (that would treat the "yes" as background
+        noise): the earlier measurement is used, and the wait is longer."""
+        frames = mic.frames()
+        try:
+            audio = record_until_silence(
+                frames, silence_seconds=0.8, max_seconds=5.0, wait_for_speech_seconds=8.0,
+                noise_level=room["noise"], on_noise=remember_noise, skip_seconds=0.16,
+            )
+        finally:
+            frames.close()
+        return ears.transcribe(audio, short_answer=True)
+
     def confirm_by_voice(tool: Tool, arguments: dict[str, Any]) -> bool:
         end_line()
-        question = tool.describe(arguments).splitlines()[0]
+        question = tool.describe(arguments).splitlines()[0].rstrip(".")
         print(f"\n  ⚠  Achoose wants to do this: {tool.describe(arguments)}")
-        mouth.say(f"Shall I do this{sir}? {question}. Please say yes or no.")
-        mouth.wait()
-        mouth.beep()
-        answer = listen()
+        return ask_and_hear(f"{question}. Shall I{sir}?")
+
+    def ask_by_voice(question: str) -> bool:
+        """'Did you mean Terminal, sir?'"""
+        end_line()
+        spoken = question.rstrip("?") + f"{sir}?"
+        print(f"\n  ?  {spoken}")
+        return ask_and_hear(spoken)
+
+    def ask_and_hear(spoken: str) -> bool:
+        mouth.say(spoken)
+        for attempt in (1, 2):
+            mouth.wait()
+            mouth.beep()
+            print("  (listening for yes or no...)", flush=True)
+            answer = listen_for_answer()
+            if answer or attempt == 2:
+                break
+            print("  (heard nothing, asking again)")
+            mouth.say(f"Sorry{sir}, I didn't hear you. {spoken}")
         allowed = heard_yes(answer)
         print(f"  You said: {answer or '(nothing)'}  →  {'✓ allowed' if allowed else '✗ declined'}")
         return allowed
 
     agent.confirm = confirm_by_voice  # the safety rule still applies, now by voice
+    agent.ask_user = ask_by_voice  # "Did you mean ...?" questions, by voice
     agent.voice = True  # answers are spoken: the brain keeps them short
 
     if wake:

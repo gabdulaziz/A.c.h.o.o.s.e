@@ -13,7 +13,7 @@ from pathlib import Path
 
 from .config import CONFIG_PATH, load_config
 from .memory import open_memory
-from .tools import Risk, Tool, ToolRegistry, builtin_tools
+from .tools import Tool, ToolRegistry, builtin_tools, computer_tools
 from .tools.memory_tool import memory_tools
 
 HELP = """Commands:
@@ -39,6 +39,16 @@ def ask_user_to_confirm(tool: Tool, arguments: dict[str, Any]) -> bool:
     allowed = answer in ("y", "yes")
     print("  ✓ allowed" if allowed else "  ✗ declined")
     return allowed
+
+
+def ask_user_yes_no(question: str) -> bool:
+    stream.end_line()
+    try:
+        answer = input(f"\n  ?  {question} [y/N] ").strip().lower()
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return False
+    return answer in ("y", "yes")
 
 
 class Stream:
@@ -83,8 +93,18 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--voice-check", action="store_true", help="test microphone, speaker, speech and wake word one by one"
     )
+    parser.add_argument(
+        "--hear-test",
+        metavar="LANG",
+        help="try how well Achoose hears you: en, ru (Russian), tg (Tajik), auto. Changes no settings",
+    )
+    parser.add_argument("--hear-model", default="base", help="speech model for --hear-test: base.en, small.en (English), base, small")
     args = parser.parse_args(argv)
     config = load_config()
+    if args.hear_test:
+        from .voice.check import run_hear_test
+
+        return run_hear_test(config, args.hear_test, args.hear_model)
     if args.voice_check:
         from .voice.check import run_check
 
@@ -104,7 +124,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"Models you have: {', '.join(installed)}")
             return 1
 
-    tools = ToolRegistry(builtin_tools(config))
+    tools = ToolRegistry(builtin_tools(config) + computer_tools(config))
     memory, why_not = open_memory(config)
     if memory:
         for tool in memory_tools(memory):
@@ -113,6 +133,7 @@ def main(argv: list[str] | None = None) -> int:
         brain,
         tools,
         confirm=ask_user_to_confirm,
+        ask=ask_user_yes_no,
         on_tool=show_tool_step,
         history_messages=config.history_messages,
         max_tool_rounds=config.max_tool_rounds,
@@ -157,7 +178,7 @@ def main(argv: list[str] | None = None) -> int:
                 print("Conversation forgotten.")
             elif cmd == "/tools":
                 for t in tools:
-                    tag = "asks first" if t.risk is not Risk.READ else "automatic"
+                    tag = "asks first" if t.risk.asks_first else "automatic"
                     print(f"  {t.name:18} ({tag})  {t.description}")
             elif cmd == "/stats":
                 print_stats(agent)
@@ -192,6 +213,10 @@ def start_voice(agent: Agent, config, push_to_talk: bool) -> int:
         print(f"Microphone: {mic.describe()}")
         mouth = Mouth(Path(config.data_dir) / "voices" / f"{config.voice_name}.onnx", config.voice_speed)
         ears = Ears(config.stt_model)
+        if config.stt_hints:
+            from .tools.computer import speech_hints
+
+            ears.hints = speech_hints()
         wake = None if push_to_talk else WakeWord(find_wake_words(config), config.wake_threshold)
         if wake:
             print(f"Wake word: {wake.phrase}")
