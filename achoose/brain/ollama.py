@@ -117,6 +117,21 @@ class OllamaBrain:
             ),
         )
 
+    def warm_up(self, messages: list[Message], tools: list[dict[str, Any]]) -> None:
+        """Read the prompt and write just 1 word, so Ollama has it ready (cached) for the real question."""
+        body: dict[str, Any] = {
+            "model": self.model,
+            "messages": [_to_ollama(m) for m in messages],
+            "stream": False,
+            "keep_alive": self.keep_alive,
+            "options": {"num_ctx": self.context_tokens, "temperature": self.temperature, "num_predict": 1},
+        }
+        if tools:
+            body["tools"] = tools
+        if self._send_think:
+            body["think"] = self.think
+        self._post("/api/chat", body)
+
     def installed_models(self) -> list[str]:
         data = self._get("/api/tags")
         return [m["name"] for m in data.get("models", [])]

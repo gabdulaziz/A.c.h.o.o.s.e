@@ -27,6 +27,7 @@ achoose/
     builtin.py    time, list folder, read file, save note
     computer.py   open/close apps, open files/websites, move to Trash, lock, sleep, shut down, restart
     memory_tool.py  search_my_files (search inside indexed folders)
+    web.py        web_search and read_web_page (Ollama web search, Wikipedia backup)
   memory/       private search index over folders you choose
     extract.py    text out of txt/code/html/pdf/docx/pptx, cut into pieces
     store.py      SQLite file with a word index + meaning fingerprints
@@ -156,6 +157,38 @@ Things you can ask (typed or spoken):
 Achoose never runs a command the brain made up: apps are started only from the installed app list,
 files only go to the Trash (never deleted for good), and only inside your home folder. Your main folders
 (Documents, Downloads, ...), hidden settings folders and Achoose's own folders are refused.
+
+## Web search
+
+Ask "search the web for the weather in Dushanbe tomorrow", "google the dollar rate", or just
+"who won the match last night?". Achoose searches, answers in 1 to 2 sentences, names the website,
+and asks "Shall I read more, sir?". Say yes and it reads the first page and gives the main points.
+Searching only reads, so it never asks first. Questions about the present ("current president",
+"latest news", "weather", "dollar rate") are always searched first, because the brain's own knowledge
+stops in 2024.
+
+Speed: when Achoose starts, the brain reads its instructions once in the background (about a minute on
+a laptop). Ollama keeps that reading, so each question afterwards only costs its new words. Type `/stats`
+after an answer to see how long reading and writing took.
+
+Where results come from (`search_service` in the settings):
+
+1. **Tavily** (default): a search service made for AI assistants. Free key at <https://app.tavily.com>
+   (1,000 searches a month, no credit card). Put it in `~/.config/achoose/config.toml`
+   (make the folder first with `mkdir -p ~/.config/achoose`): `tavily_api_key = "tvly-..."`.
+   Without a key it still works, but slower and with a small limit.
+   Tavily also sends a short ready-made answer, which Achoose speaks directly (a few seconds instead of
+   half a minute). If there is none, your local brain writes the answer from the results.
+   `web_ready_answers = false` makes the local brain write every answer.
+2. **Ollama web search** (`search_service = "ollama"`, `ollama_api_key`): needs paid Ollama credits.
+3. **Wikipedia** (backup, no account): used when the main service fails. Good for "who is / what is",
+   not for news, weather or prices.
+
+"President of Tajikistan, Tanzania and Pakistan" becomes one search per country. When the local brain
+writes an answer, Achoose checks every name in it against the search results and says so if one isn't there.
+
+Only your search words (or a page address) leave the laptop. Achoose uses official search services
+only; it never scrapes search engines or gets around CAPTCHAs.
 
 ### When Achoose mishears you
 

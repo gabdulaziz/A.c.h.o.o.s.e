@@ -8,6 +8,7 @@ The confirmation gate lives here. Every tool marked Risk.CHANGE goes through
 from __future__ import annotations
 
 import re
+import threading
 from datetime import datetime
 from typing import Any, Callable
 
@@ -51,6 +52,141 @@ You can also control this computer: open and close apps, open files, folders and
 When the user asks for one of these, call the tool at once. The user is asked to confirm risky steps automatically, so never ask "are you sure" yourself.
 To open a folder or file, call open_file_or_website with its path or just its name (e.g. Downloads); never open the Files app for that.
 To delete, call move_to_trash with the full path or just the name the user said. Only to close open folders, close the app "Files"."""
+
+
+WEB_PROMPT = """
+You can search the internet with web_search. Use it for news, weather, prices, sports, recent events, who holds an office now, or when the user says search, look up or google.
+Your own knowledge stops in 2024 and is often out of date: never answer a question about the present (current, latest, now, today) from memory; search first.
+Answer from the search results in 1 to 2 plain sentences and say which website it came from (e.g. "according to bbc.com"). Use only facts written in the results; if they do not answer the question, say you could not find it.
+Then ask "Shall I read more{sir}?". If the user says yes, call read_web_page with the result number and give the main points in at most 3 sentences. Never read out web addresses."""
+
+# "Search the web for X", "google X", "look up X online": searched straight away,
+# so a small brain can't forget to search. The brain then answers from the results.
+SEARCH_COMMAND = re.compile(
+    r"^\W*(?:(?:hey|hi|ok|okay|so|please|achoose|jarvis|can you|could you|would you)\W+)*"
+    r"(?:"
+    r"(?:search|look)\s+(?:on\s+)?(?:the\s+)?(?:web|internet|online|google)\s+(?:for|about)\s+(?P<q1>.+?)"
+    r"|google\s+(?:for\s+)?(?P<q2>.+?)"
+    r"|(?:search|look)\s+(?:up\s+|for\s+)?(?P<q3>.+?)\s+(?:online|on\s+(?:the\s+)?(?:web|internet|google))"
+    r")(?:\s+(?:please|for me|sir))*\W*$",
+    re.IGNORECASE,
+)
+
+
+# Questions about the present ("who is the current president of ...", "latest news",
+# "weather tomorrow", "dollar rate"): the small brain tends to answer these from
+# its old memory, so Achoose searches first, in code.
+CURRENT_FACT = re.compile(
+    r"\b(?:current(?:ly)?|latest|recent(?:ly)?|right now|nowadays|these days|today's"
+    r"|this (?:week|month|year|season)|news|headlines?|weather|forecast|temperature outside"
+    r"|prices?|costs? of|exchange rate|(?:dollar|euro|rouble|ruble|somoni|bitcoin) rate|rate of the"
+    r"|scores?|who won|match result|election|president|prime minister|ceo of|in (?:20[2-9]\d))\b",
+    re.IGNORECASE,
+)
+# ...but not when it is about the user's own things (files, notes, folders).
+PERSONAL = re.compile(
+    r"\b(?:my|mine|our|file|files|folder|folders|note|notes|document|documents|downloads|lab|labs|pdf)\b",
+    re.IGNORECASE,
+)
+QUESTIONISH = re.compile(
+    r"\?\s*$|^\W*(?:(?:hey|hi|ok|okay|so|please|achoose|jarvis)\W+)*"
+    r"(?:who|what|what's|whats|when|where|which|how|is|are|was|were|did|does|do|will|tell me|give me|any)\b",
+    re.IGNORECASE,
+)
+FILLER_START = re.compile(r"^\W*(?:(?:hey|hi|ok|okay|so|please|achoose|jarvis|sir)\W+)+", re.IGNORECASE)
+
+
+def current_fact_question(text: str) -> str | None:
+    """Search words if the text asks about the present world (not the user's own files)."""
+    t = text.strip()
+    if not (CURRENT_FACT.search(t) and QUESTIONISH.search(t)) or PERSONAL.search(t):
+        return None
+    return FILLER_START.sub("", t).strip(" ?.!,") or None
+
+
+# "Yes" (and similar) after "Shall I read more?"
+YES_READ_MORE = re.compile(
+    r"^\W*(?:yes|yeah|yep|sure|ok|okay|please|go on|go ahead|read (?:it|more|on)|tell me more|more)\b[\w\s,.!']*$",
+    re.IGNORECASE,
+)
+
+# Added to search results, so the brain answers from them right away.
+FROM_RESULTS = (
+    "\n\n(Answer in 1 to 2 sentences using ONLY facts written in these results, and name the website. "
+    "If a part of the question is not answered in them, say you could not find it. Do not search again.)"
+)
+WEB_TOOLS = ("web_search", "read_web_page")
+
+# Fact check: names in an answer that appear nowhere in the search results.
+_NAME = re.compile(r"\b[A-Z][\w'’.-]*(?:\s+(?:[A-Z][\w'’.-]*|bin|al|de|van|von))*")
+_NOT_NAMES = set(
+    """a an the as at by for from in into of on to with and or but if so it its it's this that these those
+    i i'm i've me my we you your he she they his her their there here what who which when where why how
+    is are was were be been has have had do does did will would shall should can could may might must not no yes
+    sir madam please thank thanks sorry hello hi okay ok note source sources according currently current latest
+    today tomorrow yesterday now also however although while after before since until then than about over
+    president prime minister king queen chancellor leader head state government republic united kingdom
+    monday tuesday wednesday thursday friday saturday sunday january february march april may june july
+    august september october november december wikipedia achoose search results read more""".split()
+)
+
+
+def unsupported_names(answer: str, evidence: str) -> list[str]:
+    """Names (capitalised words) in the answer that the search results never mention."""
+    seen = evidence.lower()
+    missing: list[str] = []
+    for m in _NAME.finditer(answer):
+        words = [re.sub(r"(?:'s|’s|[.'’-])$", "", w) for w in m.group().split()]
+        words = [w for w in words if len(w) > 2 and w.lower() not in _NOT_NAMES]
+        at_start = not answer[: m.start()].strip() or answer[: m.start()].rstrip()[-1] in ".!?:"
+        if at_start and len(m.group().split()) == 1:
+            continue  # "Unfortunately, ..." is just the first word of a sentence
+        if words and not all(w.lower() in seen for w in words):
+            name = " ".join(words)
+            if name not in missing:
+                missing.append(name)
+    return missing
+
+
+def first_sentence(text: str) -> str:
+    """'Rahmon is president. He was born ...' -> 'Rahmon is president.' (dates like '5 Oct.' are kept whole)."""
+    m = re.search(r"^.+?[.!?](?=\s+[A-Z\"“(]|\s*$)", text.strip())
+    return m.group(0) if m else text.strip()
+
+
+def ready_answer(results: list[str], call_user: str = "", voice: bool = False) -> tuple[str, str] | None:
+    """(short answer, the rest) made from the search service's own answers, if every part has one.
+
+    The short answer keeps the first sentence of each part; the rest is told
+    when the user says yes to "Shall I read more?"."""
+    answers, sites = [], []
+    for result in results:
+        for section in result.split("Search results for '")[1:]:
+            m = re.search(r"^Ready answer: (.+?)(?: \[([^\]]+)\])?$", section, re.MULTILINE)
+            if not m:
+                return None
+            answers.append(m.group(1).strip())
+            if m.group(2) and m.group(2) not in sites:
+                sites.append(m.group(2))
+    if not answers:
+        return None
+    sir = f", {call_user}" if call_user else ""
+    source = ""
+    if sites and not voice:  # website names are shown on screen, not read aloud
+        named = sites[0] if len(sites) == 1 else ", ".join(sites[:-1]) + " and " + sites[-1]
+        source = f" (Sources: {named}.)" if len(sites) > 1 else f" (Source: {named}.)"
+    short = [first_sentence(a) for a in answers]
+    rest = " ".join(a[len(f):].strip() for a, f in zip(answers, short) if a[len(f):].strip())
+    return f"{' '.join(short)}{source} Shall I read more{sir}?", rest
+
+
+def search_command(text: str) -> str | None:
+    """The search words if the text plainly asks for a web search."""
+    m = SEARCH_COMMAND.search(text.strip())
+    if not m:
+        return None
+    query = next(g for g in (m.group("q1"), m.group("q2"), m.group("q3")) if g)
+    return query.strip(" .,?!") or None
 
 
 VOICE_PROMPT = """
@@ -120,11 +256,13 @@ def folder_question(text: str) -> dict | None:
 
 
 def build_system_prompt(
-    memory_folders: str = "", call_user: str = "", voice: bool = False, computer: bool = False
+    memory_folders: str = "", call_user: str = "", voice: bool = False, computer: bool = False, web: bool = False
 ) -> str:
     extra = MEMORY_PROMPT.format(folders=memory_folders) if memory_folders else ""
     if computer:
         extra += COMPUTER_PROMPT
+    if web:
+        extra += WEB_PROMPT.replace("{sir}", f", {call_user}" if call_user else "")
     if call_user:
         extra += f"\nYou have the calm, polite, formal manner of a British butler. Address the user as '{call_user}' now and then. Never invent facts, times, places or offers: say only what you know or what a tool returned."
     if voice:
@@ -185,8 +323,11 @@ class Agent:
         self.call_user = call_user
         self.ask_user = ask or (lambda question: False)
         self.voice = False  # set True in voice mode: answers are spoken
+        self._offered_read_more = False  # last answer asked "Shall I read more?"
+        self._more = ""  # the rest of the last ready answer, for "yes, read more"
         self.history: list[Message] = []
         self.last_stats: list[BrainStats] = []
+        self.last_source = ""
 
     def reset(self) -> None:
         self.history.clear()
@@ -196,10 +337,12 @@ class Agent:
         self.history.append(Message("user", text))
         self._trim_history()
         self.last_stats = []
+        self.last_source = "brain"  # who made the answer: brain, search, clock or computer
         clock = CLOCK_QUESTION.search(text.strip())
         if clock:
             asks_time = any(clock.group(g) and clock.group(g).lower() == "time" for g in ("t1", "t2", "t3", "t4"))
             answer = clock_answer(datetime.now(), asks_time, self.call_user)
+            self.last_source = "clock"
             if on_text:
                 on_text(answer)
             self.history.append(Message("assistant", answer))
@@ -225,6 +368,41 @@ class Agent:
                 self.history.append(Message("assistant", "(The result above was shown to the user.)"))
                 # "How many ...?" gets just the number, not the whole list.
                 return result.splitlines()[0] if count_only and look["only"] else result
+        offered = self._offered_read_more
+        self._offered_read_more = False
+        if not offered:
+            self._more = ""
+        evidence: list[str] = []  # web results seen this turn, for the fact check
+        if self.tools.get("web_search"):
+            query = search_command(text) or current_fact_question(text)
+            call = None
+            if query:
+                call = ToolCall("web_search", {"query": query})
+            elif offered and YES_READ_MORE.search(text.strip()) and self._more:
+                # The rest of the search service's answer: instant, no page download.
+                more, self._more = self._more, ""
+                sir = f", {self.call_user}" if self.call_user else ""
+                return self._finish(
+                    f"{more} Shall I read more from the website{sir}?" if self.tools.get("read_web_page") else more,
+                    on_text=on_text,
+                )
+            elif offered and YES_READ_MORE.search(text.strip()) and self.tools.get("read_web_page"):
+                call = ToolCall("read_web_page", {"page": "1"})
+            if call:
+                # Searched in code: the brain can't skip it or answer from old memory.
+                self.history.append(Message("assistant", "", tool_calls=[call]))
+                result, ok = self._run_tool(call)
+                quick = ready_answer([result], self.call_user, self.voice) if ok and call.name == "web_search" else None
+                if quick:
+                    # The search service already answered: no slow brain call needed.
+                    self.history.append(Message("tool", result, tool_name=call.name))
+                    return self._finish(*quick, on_text=on_text)
+                if ok:
+                    evidence.append(result)
+                    result += FROM_RESULTS if call.name == "web_search" else (
+                        "\n\n(Give the main points of this page in at most 3 sentences.)"
+                    )
+                self.history.append(Message("tool", result, tool_name=call.name))
         if TIME_QUESTION.search(text) and self.tools.get("get_current_time"):
             call = ToolCall("get_current_time", {})
             self.history.append(Message("assistant", "", tool_calls=[call]))
@@ -250,15 +428,38 @@ class Agent:
             if hold:
                 hold.flush()
 
-            self.history.append(Message("assistant", reply.content, tool_calls=reply.tool_calls))
             if not reply.tool_calls:
-                return reply.content
+                content = reply.content
+                if evidence:
+                    missing = unsupported_names(content, "\n".join([text, *evidence]))
+                    if missing:
+                        sir = f", {self.call_user}" if self.call_user else ""
+                        note = (
+                            f" Note{sir}: I could not confirm {', '.join(missing)} in the search results, "
+                            "so please treat that as unsure."
+                        )
+                        if on_text:
+                            on_text(note)
+                        content += note
+                self.history.append(Message("assistant", content))
+                self._offered_read_more = "read more" in content.lower()
+                return content
+            self.history.append(Message("assistant", reply.content, tool_calls=reply.tool_calls))
             shown: list[str] = []
+            searched: list[str] = []
             for call in reply.tool_calls:
                 result, ok = self._run_tool(call)
                 self.history.append(Message("tool", result, tool_name=call.name))
                 tool = self.tools.get(call.name)
                 shown.append(result if ok and tool and tool.show_directly else "")
+                if ok and call.name in WEB_TOOLS:
+                    evidence.append(result)
+                    if call.name == "web_search":
+                        searched.append(result)
+            if searched and len(searched) == len(reply.tool_calls):
+                quick = ready_answer(searched, self.call_user, self.voice)
+                if quick:
+                    return self._finish(*quick, on_text=on_text)
             if all(shown):
                 # Every result can be shown as it is: skip the slow re-writing step.
                 # The brain still has the results in the history for follow-ups.
@@ -268,6 +469,38 @@ class Agent:
         answer = "I stopped because that took too many steps. Could you ask in a simpler way?"
         self.history.append(Message("assistant", answer))
         return answer
+
+    def _finish(self, answer: str, more: str = "", on_text: Callable[[str], None] | None = None) -> str:
+        """Give an answer made in code (not written by the brain). `more` is told on "yes, read more"."""
+        self.last_source = "search"
+        self._more = more
+        if on_text:
+            on_text(answer)
+        self.history.append(Message("assistant", answer))
+        self._offered_read_more = "read more" in answer.lower()
+        return answer
+
+    def warm_up(self) -> threading.Thread | None:
+        """Let the brain read its long instructions now, in the background.
+
+        Reading them (~2,000 words) takes about a minute on a laptop processor.
+        Ollama remembers what it last read, so afterwards each question only
+        costs the new words. Call again if the instructions change (voice mode)."""
+        warm = getattr(self.brain, "warm_up", None)
+        if warm is None:
+            return None
+        messages = [*self._messages(), Message("user", "hello")]
+        schemas = self.tools.schemas()
+
+        def run() -> None:
+            try:
+                warm(messages, schemas)
+            except Exception:  # noqa: BLE001 - a failed warm-up only means a slower first answer
+                pass
+
+        thread = threading.Thread(target=run, name="achoose-warm-up", daemon=True)
+        thread.start()
+        return thread
 
     # ---- internals ----------------------------------------------------
 
@@ -304,7 +537,8 @@ class Agent:
 
     def _messages(self) -> list[Message]:
         computer = self.tools.get("open_app") is not None
-        system = build_system_prompt(self.memory_folders, self.call_user, self.voice, computer)
+        web = self.tools.get("web_search") is not None
+        system = build_system_prompt(self.memory_folders, self.call_user, self.voice, computer, web)
         return [Message("system", system), *self.history]
 
     def _trim_history(self) -> None:

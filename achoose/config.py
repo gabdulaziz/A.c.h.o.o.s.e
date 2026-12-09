@@ -64,6 +64,16 @@ class Config:
     call_user: str = "sir"  # how Achoose addresses you; "" for nothing
     input_device: str = ""  # microphone number or name part; "" = system default (see --voice-check)
 
+    # Web search (web_search tool).
+    # "tavily" (free key at https://app.tavily.com, 1,000 searches a month; works
+    # slower without a key), "ollama" (needs paid Ollama credits) or "wikipedia".
+    search_service: str = "tavily"
+    tavily_api_key: str = ""
+    ollama_api_key: str = ""
+    web_results: int = 4  # results read per search; more = slower answers
+    # Speak the search service's own short answer (fast). False: the local brain writes every answer.
+    web_ready_answers: bool = True
+
     # How many past messages to keep in the conversation (keeps it fast)
     history_messages: int = 20
 
@@ -79,6 +89,8 @@ class Config:
 _ENV = {
     "ACHOOSE_MODEL": "model",
     "ACHOOSE_OLLAMA_HOST": "ollama_host",
+    "OLLAMA_API_KEY": "ollama_api_key",
+    "TAVILY_API_KEY": "tavily_api_key",
 }
 
 

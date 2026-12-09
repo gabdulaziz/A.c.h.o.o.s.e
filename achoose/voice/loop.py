@@ -93,6 +93,7 @@ def run_voice(
     agent.confirm = confirm_by_voice  # the safety rule still applies, now by voice
     agent.ask_user = ask_by_voice  # "Did you mean ...?" questions, by voice
     agent.voice = True  # answers are spoken: the brain keeps them short
+    agent.warm_up()  # read the (voice) instructions now, while the greeting plays
 
     if wake:
         mouth.say(f"Online and ready{sir}. Say {wake.spoken} when you need me.")

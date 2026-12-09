@@ -13,7 +13,7 @@ from pathlib import Path
 
 from .config import CONFIG_PATH, load_config
 from .memory import open_memory
-from .tools import Tool, ToolRegistry, builtin_tools, computer_tools
+from .tools import Tool, ToolRegistry, builtin_tools, computer_tools, web_tools
 from .tools.memory_tool import memory_tools
 
 HELP = """Commands:
@@ -124,7 +124,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"Models you have: {', '.join(installed)}")
             return 1
 
-    tools = ToolRegistry(builtin_tools(config) + computer_tools(config))
+    tools = ToolRegistry(builtin_tools(config) + computer_tools(config) + web_tools(config))
     memory, why_not = open_memory(config)
     if memory:
         for tool in memory_tools(memory):
@@ -145,6 +145,7 @@ def main(argv: list[str] | None = None) -> int:
         print(memory_status(memory, why_not))
         return start_voice(agent, config, push_to_talk=args.push_to_talk)
 
+    agent.warm_up()  # the brain reads its instructions now, so the first answer is quicker
     print(f"Achoose is ready (brain: {brain.name}). Type /help for commands.")
     print(memory_status(memory, why_not))
     if not CONFIG_PATH.exists():
@@ -292,15 +293,24 @@ def _short(path) -> str:
 
 def print_stats(agent: Agent) -> None:
     if not agent.last_stats:
-        print("No answer yet.")
+        print({
+            "": "No answer yet.",
+            "search": "Last answer: the search service's own ready answer. The brain wasn't needed (0 s of brain time).",
+            "clock": "Last answer: read straight from the clock. The brain wasn't needed.",
+        }.get(agent.last_source, "Last answer: made directly by Achoose (a folder or app step). The brain wasn't needed."))
         return
     total = sum(s.total_seconds for s in agent.last_stats)
     out_tokens = sum(s.output_tokens for s in agent.last_stats)
     out_secs = sum(s.output_seconds for s in agent.last_stats)
     speed = out_tokens / out_secs if out_secs else 0
+    read_tokens = sum(s.prompt_tokens for s in agent.last_stats)
+    read_secs = sum(s.prompt_seconds for s in agent.last_stats)
+    load = sum(s.load_seconds for s in agent.last_stats)
     print(
-        f"Last answer: {total:.1f}s total, {len(agent.last_stats)} brain call(s), "
-        f"{speed:.1f} tokens per second"
+        f"Last answer: {total:.1f}s total, {len(agent.last_stats)} brain call(s).\n"
+        f"  Reading:  {read_tokens} new tokens in {read_secs:.1f}s\n"
+        f"  Writing:  {out_tokens} tokens in {out_secs:.1f}s ({speed:.1f} per second)"
+        + (f"\n  Loading the model: {load:.1f}s" if load >= 1 else "")
     )
 
 
