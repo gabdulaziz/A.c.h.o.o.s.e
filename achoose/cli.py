@@ -145,6 +145,7 @@ def main(argv: list[str] | None = None) -> int:
         print(memory_status(memory, why_not))
         return start_voice(agent, config, push_to_talk=args.push_to_talk)
 
+    agent.warm_up()  # the brain reads its instructions now, so the first answer is quicker
     print(f"Achoose is ready (brain: {brain.name}). Type /help for commands.")
     print(memory_status(memory, why_not))
     if not CONFIG_PATH.exists():
@@ -298,9 +299,14 @@ def print_stats(agent: Agent) -> None:
     out_tokens = sum(s.output_tokens for s in agent.last_stats)
     out_secs = sum(s.output_seconds for s in agent.last_stats)
     speed = out_tokens / out_secs if out_secs else 0
+    read_tokens = sum(s.prompt_tokens for s in agent.last_stats)
+    read_secs = sum(s.prompt_seconds for s in agent.last_stats)
+    load = sum(s.load_seconds for s in agent.last_stats)
     print(
-        f"Last answer: {total:.1f}s total, {len(agent.last_stats)} brain call(s), "
-        f"{speed:.1f} tokens per second"
+        f"Last answer: {total:.1f}s total, {len(agent.last_stats)} brain call(s).\n"
+        f"  Reading:  {read_tokens} new tokens in {read_secs:.1f}s\n"
+        f"  Writing:  {out_tokens} tokens in {out_secs:.1f}s ({speed:.1f} per second)"
+        + (f"\n  Loading the model: {load:.1f}s" if load >= 1 else "")
     )
 
 

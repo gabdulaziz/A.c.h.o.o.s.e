@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import unittest
 
-from achoose.agent import Agent, build_system_prompt, search_command
+from achoose.agent import Agent, build_system_prompt, current_fact_question, search_command
 from achoose.brain import BrainReply
 from achoose.config import Config
 from achoose.tools import Risk, ToolError, ToolRegistry, web_tools
@@ -165,7 +165,77 @@ class SearchCommandTests(unittest.TestCase):
         self.assertNotIn("web_search", build_system_prompt(web=False))
 
 
+class CurrentFactTests(unittest.TestCase):
+    def test_present_world_questions_search(self):
+        cases = {
+            "who is the current president of Tajikistan, Tanzania and Pakistan":
+                "who is the current president of Tajikistan, Tanzania and Pakistan",
+            "Hey Achoose, what's the latest news?": "what's the latest news",
+            "what is the weather in Dushanbe tomorrow?": "what is the weather in Dushanbe tomorrow",
+            "what's the dollar rate": "what's the dollar rate",
+            "who won the match yesterday?": "who won the match yesterday",
+            "tell me the price of bitcoin": "tell me the price of bitcoin",
+        }
+        for text, query in cases.items():
+            self.assertEqual(current_fact_question(text), query, text)
+
+    def test_other_questions_do_not(self):
+        for text in (
+            "what is the capital of France",
+            "what is the latest file in my Downloads?",
+            "open the news folder",
+            "find my notes about the election",
+            "write a poem about the weather",  # not a question
+            "hello",
+        ):
+            self.assertIsNone(current_fact_question(text), text)
+
+
 class AgentWebTests(unittest.TestCase):
+    def test_current_fact_searches_even_if_brain_would_not(self):
+        found, net = tools("abc")
+        brain = ScriptedBrain([BrainReply("Dushanbe will be sunny, according to weather.com. Shall I read more, sir?")])
+        agent = Agent(brain, ToolRegistry(list(found.values())), call_user="sir")
+        agent.ask("what's the weather in Dushanbe tomorrow?")
+        self.assertEqual(net.calls[0][0], OLLAMA_SEARCH_URL)
+        tool_msg = [m for m in brain.seen[0] if m.role == "tool"][0].content
+        self.assertIn("Answer from these results only", tool_msg)
+        self.assertIn("knowledge stops in 2024", brain.seen[0][0].content)
+
+    def test_yes_after_offer_reads_first_result_in_code(self):
+        found, net = tools("abc")
+        brain = ScriptedBrain([
+            BrainReply("Sunny tomorrow, according to weather.com. Shall I read more, sir?"),
+            BrainReply("Tomorrow: sunny and 12 degrees, sir."),
+        ])
+        agent = Agent(brain, ToolRegistry(list(found.values())), call_user="sir")
+        agent.ask("search the web for weather in Dushanbe")
+        self.assertEqual(agent.ask("yes please"), "Tomorrow: sunny and 12 degrees, sir.")
+        self.assertEqual(net.calls[-1], (OLLAMA_FETCH_URL, {"url": "https://www.weather.com/dushanbe"}, {"Authorization": "Bearer abc"}))
+        self.assertEqual(len(brain.seen), 2)  # one brain call per answer
+
+    def test_yes_without_offer_is_left_to_the_brain(self):
+        found, net = tools("abc")
+        brain = ScriptedBrain([BrainReply("Hello, sir."), BrainReply("Very good, sir.")])
+        agent = Agent(brain, ToolRegistry(list(found.values())), call_user="sir")
+        agent.ask("hello")
+        agent.ask("yes")
+        self.assertEqual(net.calls, [])
+
+    def test_warm_up_sends_the_same_instructions(self):
+        class WarmBrain(ScriptedBrain):
+            def warm_up(self, messages, tools):
+                self.warmed = (messages, tools)
+
+        found, _ = tools("abc")
+        brain = WarmBrain([BrainReply("Hi.")])
+        agent = Agent(brain, ToolRegistry(list(found.values())), call_user="sir")
+        agent.warm_up().join()
+        agent.ask("hi")
+        warmed_messages, warmed_tools = brain.warmed
+        self.assertEqual(warmed_messages[0].content, brain.seen[0][0].content)  # same system prompt = reused
+        self.assertEqual(warmed_tools, agent.tools.schemas())
+
     def test_search_command_searches_before_the_brain(self):
         found, net = tools("abc")
         brain = ScriptedBrain([BrainReply("Sunny and 12 degrees tomorrow, according to weather.com. Shall I read more, sir?")])
@@ -186,8 +256,9 @@ class AgentWebTests(unittest.TestCase):
             BrainReply("Tomorrow will be sunny and 12 degrees."),
         ])
         agent = Agent(brain, ToolRegistry(list(found.values())), call_user="sir")
-        agent.ask("what's the weather in Dushanbe tomorrow?")
-        self.assertEqual(agent.ask("yes"), "Tomorrow will be sunny and 12 degrees.")
+        agent.ask("will it rain at the weekend in Dushanbe")
+        agent._offered_read_more = False  # brain-driven path
+        self.assertEqual(agent.ask("go on then, read number one"), "Tomorrow will be sunny and 12 degrees.")
         self.assertEqual(net.calls[-1][0], OLLAMA_FETCH_URL)
 
 

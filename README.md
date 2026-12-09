@@ -163,13 +163,19 @@ files only go to the Trash (never deleted for good), and only inside your home f
 Ask "search the web for the weather in Dushanbe tomorrow", "google the dollar rate", or just
 "who won the match last night?". Achoose searches, answers in 1 to 2 sentences, names the website,
 and asks "Shall I read more, sir?". Say yes and it reads the first page and gives the main points.
-Searching only reads, so it never asks first.
+Searching only reads, so it never asks first. Questions about the present ("current president",
+"latest news", "weather", "dollar rate") are always searched first, because the brain's own knowledge
+stops in 2024.
+
+Speed: when Achoose starts, the brain reads its instructions once in the background (about a minute on
+a laptop). Ollama keeps that reading, so each question afterwards only costs its new words. Type `/stats`
+after an answer to see how long reading and writing took.
 
 Where results come from:
 
 1. **Ollama web search** (main): make a free account at ollama.com, create a key at
-   <https://ollama.com/settings/keys>, and put it in `~/.config/achoose/config.toml`:
-   `ollama_api_key = "..."`. The key is like a password: keep that file private.
+   <https://ollama.com/settings/keys>, and put it in `~/.config/achoose/config.toml`
+   (make the folder first with `mkdir -p ~/.config/achoose`): `ollama_api_key = "..."`. The key is like a password: keep that file private.
 2. **Wikipedia** (backup, no account): used when there is no key or Ollama's service can't be reached.
    Good for "who is / what is", not for news, weather or prices.
 

@@ -8,6 +8,7 @@ The confirmation gate lives here. Every tool marked Risk.CHANGE goes through
 from __future__ import annotations
 
 import re
+import threading
 from datetime import datetime
 from typing import Any, Callable
 
@@ -54,7 +55,8 @@ To delete, call move_to_trash with the full path or just the name the user said.
 
 
 WEB_PROMPT = """
-You can search the internet with web_search. Use it for news, weather, prices, sports, recent events, or when the user says search, look up or google. Never guess current facts.
+You can search the internet with web_search. Use it for news, weather, prices, sports, recent events, who holds an office now, or when the user says search, look up or google.
+Your own knowledge stops in 2024 and is often out of date: never answer a question about the present (current, latest, now, today) from memory; search first.
 Answer from the search results in 1 to 2 plain sentences and say which website it came from (e.g. "according to bbc.com"). If the results do not answer the question, say so honestly.
 Then ask "Shall I read more{sir}?". If the user says yes, call read_web_page with the result number and give the main points in at most 3 sentences. Never read out web addresses."""
 
@@ -68,6 +70,50 @@ SEARCH_COMMAND = re.compile(
     r"|(?:search|look)\s+(?:up\s+|for\s+)?(?P<q3>.+?)\s+(?:online|on\s+(?:the\s+)?(?:web|internet|google))"
     r")(?:\s+(?:please|for me|sir))*\W*$",
     re.IGNORECASE,
+)
+
+
+# Questions about the present ("who is the current president of ...", "latest news",
+# "weather tomorrow", "dollar rate"): the small brain tends to answer these from
+# its old memory, so Achoose searches first, in code.
+CURRENT_FACT = re.compile(
+    r"\b(?:current(?:ly)?|latest|recent(?:ly)?|right now|nowadays|these days|today's"
+    r"|this (?:week|month|year|season)|news|headlines?|weather|forecast|temperature outside"
+    r"|prices?|costs? of|exchange rate|(?:dollar|euro|rouble|ruble|somoni|bitcoin) rate|rate of the"
+    r"|scores?|who won|match result|election|president|prime minister|ceo of|in (?:20[2-9]\d))\b",
+    re.IGNORECASE,
+)
+# ...but not when it is about the user's own things (files, notes, folders).
+PERSONAL = re.compile(
+    r"\b(?:my|mine|our|file|files|folder|folders|note|notes|document|documents|downloads|lab|labs|pdf)\b",
+    re.IGNORECASE,
+)
+QUESTIONISH = re.compile(
+    r"\?\s*$|^\W*(?:(?:hey|hi|ok|okay|so|please|achoose|jarvis)\W+)*"
+    r"(?:who|what|what's|whats|when|where|which|how|is|are|was|were|did|does|do|will|tell me|give me|any)\b",
+    re.IGNORECASE,
+)
+FILLER_START = re.compile(r"^\W*(?:(?:hey|hi|ok|okay|so|please|achoose|jarvis|sir)\W+)+", re.IGNORECASE)
+
+
+def current_fact_question(text: str) -> str | None:
+    """Search words if the text asks about the present world (not the user's own files)."""
+    t = text.strip()
+    if not (CURRENT_FACT.search(t) and QUESTIONISH.search(t)) or PERSONAL.search(t):
+        return None
+    return FILLER_START.sub("", t).strip(" ?.!,") or None
+
+
+# "Yes" (and similar) after "Shall I read more?"
+YES_READ_MORE = re.compile(
+    r"^\W*(?:yes|yeah|yep|sure|ok|okay|please|go on|go ahead|read (?:it|more|on)|tell me more|more)\b[\w\s,.!']*$",
+    re.IGNORECASE,
+)
+
+# Added to search results, so the brain answers from them right away.
+FROM_RESULTS = (
+    "\n\n(Answer from these results only, in 1 to 2 sentences, and name the website. "
+    "Do not search again.)"
 )
 
 
@@ -214,6 +260,7 @@ class Agent:
         self.call_user = call_user
         self.ask_user = ask or (lambda question: False)
         self.voice = False  # set True in voice mode: answers are spoken
+        self._offered_read_more = False  # last answer asked "Shall I read more?"
         self.history: list[Message] = []
         self.last_stats: list[BrainStats] = []
 
@@ -254,12 +301,24 @@ class Agent:
                 self.history.append(Message("assistant", "(The result above was shown to the user.)"))
                 # "How many ...?" gets just the number, not the whole list.
                 return result.splitlines()[0] if count_only and look["only"] else result
-        query = search_command(text) if self.tools.get("web_search") else None
-        if query:
-            call = ToolCall("web_search", {"query": query})
-            self.history.append(Message("assistant", "", tool_calls=[call]))
-            result, _ = self._run_tool(call)
-            self.history.append(Message("tool", result, tool_name=call.name))
+        offered = self._offered_read_more
+        self._offered_read_more = False
+        if self.tools.get("web_search"):
+            query = search_command(text) or current_fact_question(text)
+            call = None
+            if query:
+                call = ToolCall("web_search", {"query": query})
+            elif offered and YES_READ_MORE.search(text.strip()) and self.tools.get("read_web_page"):
+                call = ToolCall("read_web_page", {"page": "1"})
+            if call:
+                # Searched in code: the brain can't skip it or answer from old memory.
+                self.history.append(Message("assistant", "", tool_calls=[call]))
+                result, ok = self._run_tool(call)
+                if ok:
+                    result += FROM_RESULTS if call.name == "web_search" else (
+                        "\n\n(Give the main points of this page in at most 3 sentences.)"
+                    )
+                self.history.append(Message("tool", result, tool_name=call.name))
         if TIME_QUESTION.search(text) and self.tools.get("get_current_time"):
             call = ToolCall("get_current_time", {})
             self.history.append(Message("assistant", "", tool_calls=[call]))
@@ -287,6 +346,7 @@ class Agent:
 
             self.history.append(Message("assistant", reply.content, tool_calls=reply.tool_calls))
             if not reply.tool_calls:
+                self._offered_read_more = "read more" in reply.content.lower()
                 return reply.content
             shown: list[str] = []
             for call in reply.tool_calls:
@@ -303,6 +363,28 @@ class Agent:
         answer = "I stopped because that took too many steps. Could you ask in a simpler way?"
         self.history.append(Message("assistant", answer))
         return answer
+
+    def warm_up(self) -> threading.Thread | None:
+        """Let the brain read its long instructions now, in the background.
+
+        Reading them (~2,000 words) takes about a minute on a laptop processor.
+        Ollama remembers what it last read, so afterwards each question only
+        costs the new words. Call again if the instructions change (voice mode)."""
+        warm = getattr(self.brain, "warm_up", None)
+        if warm is None:
+            return None
+        messages = [*self._messages(), Message("user", "hello")]
+        schemas = self.tools.schemas()
+
+        def run() -> None:
+            try:
+                warm(messages, schemas)
+            except Exception:  # noqa: BLE001 - a failed warm-up only means a slower first answer
+                pass
+
+        thread = threading.Thread(target=run, name="achoose-warm-up", daemon=True)
+        thread.start()
+        return thread
 
     # ---- internals ----------------------------------------------------
 
