@@ -293,7 +293,11 @@ def _short(path) -> str:
 
 def print_stats(agent: Agent) -> None:
     if not agent.last_stats:
-        print("No answer yet.")
+        print({
+            "": "No answer yet.",
+            "search": "Last answer: the search service's own ready answer. The brain wasn't needed (0 s of brain time).",
+            "clock": "Last answer: read straight from the clock. The brain wasn't needed.",
+        }.get(agent.last_source, "Last answer: made directly by Achoose (a folder or app step). The brain wasn't needed."))
         return
     total = sum(s.total_seconds for s in agent.last_stats)
     out_tokens = sum(s.output_tokens for s in agent.last_stats)

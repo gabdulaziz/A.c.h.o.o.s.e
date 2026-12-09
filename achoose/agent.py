@@ -315,6 +315,7 @@ class Agent:
         self._offered_read_more = False  # last answer asked "Shall I read more?"
         self.history: list[Message] = []
         self.last_stats: list[BrainStats] = []
+        self.last_source = ""
 
     def reset(self) -> None:
         self.history.clear()
@@ -324,10 +325,12 @@ class Agent:
         self.history.append(Message("user", text))
         self._trim_history()
         self.last_stats = []
+        self.last_source = "brain"  # who made the answer: brain, search, clock or computer
         clock = CLOCK_QUESTION.search(text.strip())
         if clock:
             asks_time = any(clock.group(g) and clock.group(g).lower() == "time" for g in ("t1", "t2", "t3", "t4"))
             answer = clock_answer(datetime.now(), asks_time, self.call_user)
+            self.last_source = "clock"
             if on_text:
                 on_text(answer)
             self.history.append(Message("assistant", answer))
@@ -447,6 +450,7 @@ class Agent:
 
     def _finish(self, answer: str, on_text: Callable[[str], None] | None) -> str:
         """Give an answer made in code (not written by the brain)."""
+        self.last_source = "search"
         if on_text:
             on_text(answer)
         self.history.append(Message("assistant", answer))

@@ -133,9 +133,15 @@ class WebToolTests(unittest.TestCase):
             split_question("who is the current president of Tajikistan, Tanzania and Pakistan"),
             [f"who is the current president of {c}" for c in ("Tajikistan", "Tanzania", "Pakistan")],
         )
+        self.assertEqual(
+            split_question("who are the current presidents of tajikistan, tanzania and pakistan and since when did they got elected"),
+            [f"who is the current president of {c} and since when did they got elected" for c in ("tajikistan", "tanzania", "pakistan")],
+        )
+        self.assertEqual(split_question("population of New Zealand and South Korea?"),
+                         ["population of New Zealand", "population of South Korea"])
         self.assertEqual(split_question("weather in London and Paris tomorrow"),
                          ["weather in London tomorrow", "weather in Paris tomorrow"])
-        for same in ("latest news", "price of the House of Lords and Commons debate tickets today in the UK",
+        for same in ("latest news", "who won the match between Real Madrid and Barcelona", "price of the House of Lords and Commons debate tickets today in the UK",
                      "what is the capital of France"):
             self.assertEqual(split_question(same), [same])
 
@@ -313,6 +319,7 @@ class AgentWebTests(unittest.TestCase):
         agent = Agent(brain, ToolRegistry(list(found.values())), call_user="sir")
         answer = agent.ask("who is the current president of Tajikistan, Tanzania and Pakistan")
         self.assertEqual(brain.seen, [])
+        self.assertEqual(agent.last_source, "search")  # /stats explains there was no brain call
         self.assertIn("Emomali Rahmon", answer)
         self.assertIn("Samia Suluhu Hassan", answer)
         self.assertIn("Asif Ali Zardari", answer)

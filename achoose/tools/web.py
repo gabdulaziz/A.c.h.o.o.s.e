@@ -103,25 +103,39 @@ def _error_reason(err: urllib.error.HTTPError) -> str:
     return f": {body[:160]}" if body else ""
 
 
-# "who is the current president of Tajikistan, Tanzania and Pakistan"
-#  -> head "who is the current president of", items Tajikistan / Tanzania / Pakistan
+# "who are the current presidents of Tajikistan, Tanzania and Pakistan and since when ..."
+#  -> head "who is the current president of", items Tajikistan / Tanzania / Pakistan,
+#     tail "and since when ..."
+_ITEM = r"[\w'-]+(?:\s+[\w'-]+)?"  # an item is one or two words ("New Zealand")
 _LIST_QUESTION = re.compile(
-    r"^(?P<head>.*?\b(?:of|in|for|at)\s+)(?P<items>[^,]+?(?:\s*,\s*[^,]+?)*,?\s+(?:and|&)\s+[^,]+?)"
-    r"(?P<tail>\s+(?:today|tomorrow|now|right now|this week|this year))?\s*\??$",
+    rf"^(?P<head>.*?\b(?:of|in|for|at)\s+(?:the\s+)?)"
+    rf"(?P<items>{_ITEM}(?:\s*,\s*{_ITEM})*\s*,?\s+(?:and|&)\s+{_ITEM}?)"
+    r"(?P<tail>(?:\s+(?:and|since|from|who|when|what|how|which|where|today|tomorrow|now|right now|this|in|as)\b.*)?)"
+    r"\s*[?.!]*$",
     re.IGNORECASE,
 )
+# Words that are never an item of the list (they start the next part of the sentence).
+_NOT_ITEMS = {"and", "since", "when", "who", "what", "how", "which", "where", "did", "do", "does", "is", "are",
+              "was", "were", "the", "they", "them", "their", "today", "tomorrow", "now", "this", "in", "as"}
+
+
+def _singular(head: str) -> str:
+    """'who are the current presidents of' -> 'who is the current president of'."""
+    head = re.sub(r"\b(who|what|which) are\b", r"\1 is", head, flags=re.IGNORECASE)
+    return re.sub(r"\b(\w{4,}[^s])s(\s+(?:of|in|for|at)\s+(?:the\s+)?)$", r"\1\2", head, flags=re.IGNORECASE)
 
 
 def split_question(query: str) -> list[str]:
     """One search per item of a list ("A, B and C"); otherwise the query itself."""
-    m = _LIST_QUESTION.match(query.strip())
-    if not m:
-        return [query]
-    items = [i.strip() for i in re.split(r"\s*,\s*(?:and\s+|&\s+)?|\s+(?:and|&)\s+", m.group("items")) if i.strip()]
-    if not 2 <= len(items) <= MAX_PARTS or any(len(i.split()) > 3 for i in items):
-        return [query]
-    tail = m.group("tail") or ""
-    return [f"{m.group('head')}{item}{tail}".strip() for item in items]
+    q = query.strip()
+    for m in _LIST_QUESTION.finditer(q):
+        items = [i.strip() for i in re.split(r"\s*,\s*(?:and\s+|&\s+)?|\s+(?:and|&)\s+", m.group("items")) if i.strip()]
+        if not 2 <= len(items) <= MAX_PARTS or any(set(i.lower().split()) & _NOT_ITEMS for i in items):
+            break
+        head = _singular(m.group("head"))
+        tail = (m.group("tail") or "").rstrip(" ?.!")
+        return [f"{head}{item}{tail}".strip() for item in items]
+    return [query]
 
 
 def _sentences(text: str, limit: int) -> str:
