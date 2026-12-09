@@ -148,8 +148,17 @@ def unsupported_names(answer: str, evidence: str) -> list[str]:
     return missing
 
 
-def ready_answer(results: list[str], call_user: str = "") -> str | None:
-    """A spoken answer made from the search service's own short answers, if every part has one."""
+def first_sentence(text: str) -> str:
+    """'Rahmon is president. He was born ...' -> 'Rahmon is president.' (dates like '5 Oct.' are kept whole)."""
+    m = re.search(r"^.+?[.!?](?=\s+[A-Z\"“(]|\s*$)", text.strip())
+    return m.group(0) if m else text.strip()
+
+
+def ready_answer(results: list[str], call_user: str = "", voice: bool = False) -> tuple[str, str] | None:
+    """(short answer, the rest) made from the search service's own answers, if every part has one.
+
+    The short answer keeps the first sentence of each part; the rest is told
+    when the user says yes to "Shall I read more?"."""
     answers, sites = [], []
     for result in results:
         for section in result.split("Search results for '")[1:]:
@@ -163,10 +172,12 @@ def ready_answer(results: list[str], call_user: str = "") -> str | None:
         return None
     sir = f", {call_user}" if call_user else ""
     source = ""
-    if sites:
+    if sites and not voice:  # website names are shown on screen, not read aloud
         named = sites[0] if len(sites) == 1 else ", ".join(sites[:-1]) + " and " + sites[-1]
         source = f" (Sources: {named}.)" if len(sites) > 1 else f" (Source: {named}.)"
-    return f"{' '.join(answers)}{source} Shall I read more{sir}?"
+    short = [first_sentence(a) for a in answers]
+    rest = " ".join(a[len(f):].strip() for a, f in zip(answers, short) if a[len(f):].strip())
+    return f"{' '.join(short)}{source} Shall I read more{sir}?", rest
 
 
 def search_command(text: str) -> str | None:
@@ -313,6 +324,7 @@ class Agent:
         self.ask_user = ask or (lambda question: False)
         self.voice = False  # set True in voice mode: answers are spoken
         self._offered_read_more = False  # last answer asked "Shall I read more?"
+        self._more = ""  # the rest of the last ready answer, for "yes, read more"
         self.history: list[Message] = []
         self.last_stats: list[BrainStats] = []
         self.last_source = ""
@@ -358,23 +370,33 @@ class Agent:
                 return result.splitlines()[0] if count_only and look["only"] else result
         offered = self._offered_read_more
         self._offered_read_more = False
+        if not offered:
+            self._more = ""
         evidence: list[str] = []  # web results seen this turn, for the fact check
         if self.tools.get("web_search"):
             query = search_command(text) or current_fact_question(text)
             call = None
             if query:
                 call = ToolCall("web_search", {"query": query})
+            elif offered and YES_READ_MORE.search(text.strip()) and self._more:
+                # The rest of the search service's answer: instant, no page download.
+                more, self._more = self._more, ""
+                sir = f", {self.call_user}" if self.call_user else ""
+                return self._finish(
+                    f"{more} Shall I read more from the website{sir}?" if self.tools.get("read_web_page") else more,
+                    on_text=on_text,
+                )
             elif offered and YES_READ_MORE.search(text.strip()) and self.tools.get("read_web_page"):
                 call = ToolCall("read_web_page", {"page": "1"})
             if call:
                 # Searched in code: the brain can't skip it or answer from old memory.
                 self.history.append(Message("assistant", "", tool_calls=[call]))
                 result, ok = self._run_tool(call)
-                quick = ready_answer([result], self.call_user) if ok and call.name == "web_search" else None
+                quick = ready_answer([result], self.call_user, self.voice) if ok and call.name == "web_search" else None
                 if quick:
                     # The search service already answered: no slow brain call needed.
                     self.history.append(Message("tool", result, tool_name=call.name))
-                    return self._finish(quick, on_text)
+                    return self._finish(*quick, on_text=on_text)
                 if ok:
                     evidence.append(result)
                     result += FROM_RESULTS if call.name == "web_search" else (
@@ -435,9 +457,9 @@ class Agent:
                     if call.name == "web_search":
                         searched.append(result)
             if searched and len(searched) == len(reply.tool_calls):
-                quick = ready_answer(searched, self.call_user)
+                quick = ready_answer(searched, self.call_user, self.voice)
                 if quick:
-                    return self._finish(quick, on_text)
+                    return self._finish(*quick, on_text=on_text)
             if all(shown):
                 # Every result can be shown as it is: skip the slow re-writing step.
                 # The brain still has the results in the history for follow-ups.
@@ -448,9 +470,10 @@ class Agent:
         self.history.append(Message("assistant", answer))
         return answer
 
-    def _finish(self, answer: str, on_text: Callable[[str], None] | None) -> str:
-        """Give an answer made in code (not written by the brain)."""
+    def _finish(self, answer: str, more: str = "", on_text: Callable[[str], None] | None = None) -> str:
+        """Give an answer made in code (not written by the brain). `more` is told on "yes, read more"."""
         self.last_source = "search"
+        self._more = more
         if on_text:
             on_text(answer)
         self.history.append(Message("assistant", answer))

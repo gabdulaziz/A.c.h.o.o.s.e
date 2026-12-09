@@ -64,7 +64,7 @@ class FakeInternet:
                     break
             else:
                 out = {"results": [{"title": r["title"], "url": r["url"], "content": r["content"]} for r in OLLAMA_RESULTS["results"]]}
-                answer = "Tomorrow in Dushanbe will be sunny, around 12 °C."
+                answer = "Tomorrow in Dushanbe will be sunny, around 12 °C. Light wind from the north."
             if self.tavily_answer and body.get("include_answer"):
                 out["answer"] = answer
             return out
@@ -308,7 +308,12 @@ class FactCheckTests(unittest.TestCase):
 
     def test_ready_answer(self):
         result = "Search results for 'x':\nReady answer: It will be sunny. [weather.com]\n[1] ..."
-        self.assertEqual(ready_answer([result], "sir"), "It will be sunny. (Source: weather.com.) Shall I read more, sir?")
+        self.assertEqual(ready_answer([result], "sir"), ("It will be sunny. (Source: weather.com.) Shall I read more, sir?", ""))
+        long = ("Search results for 'x':\nReady answer: Emomali Rahmon has been President of Tajikistan since 16 Nov. 1994. "
+                "He was born in Danghara. He is 73. [en.wikipedia.org]")
+        short, rest = ready_answer([long], "sir", voice=True)
+        self.assertEqual(short, "Emomali Rahmon has been President of Tajikistan since 16 Nov. 1994. Shall I read more, sir?")
+        self.assertEqual(rest, "He was born in Danghara. He is 73.")
         self.assertIsNone(ready_answer(["Search results for 'x':\n[1] no answer here"], "sir"))
 
 
@@ -324,6 +329,20 @@ class AgentWebTests(unittest.TestCase):
         self.assertIn("Samia Suluhu Hassan", answer)
         self.assertIn("Asif Ali Zardari", answer)
         self.assertTrue(answer.endswith("Shall I read more, sir?"))
+
+    def test_yes_tells_the_rest_then_reads_the_page(self):
+        net = FakeInternet()
+        found, _ = tools("k", net, service="tavily")
+        brain = ScriptedBrain([BrainReply("Tomorrow: sunny and 12 degrees, sir.")])
+        agent = Agent(brain, ToolRegistry(list(found.values())), call_user="sir")
+        agent.voice = True
+        first = agent.ask("what's the weather in Dushanbe tomorrow?")
+        self.assertEqual(first, "Tomorrow in Dushanbe will be sunny, around 12 °C. Shall I read more, sir?")  # no site list in voice
+        more = agent.ask("yes")
+        self.assertEqual(more, "Light wind from the north. Shall I read more from the website, sir?")
+        self.assertEqual(brain.seen, [])
+        self.assertEqual(agent.ask("yes please"), "Tomorrow: sunny and 12 degrees, sir.")
+        self.assertEqual(net.calls[-1][0], TAVILY_EXTRACT_URL)
 
     def test_brain_answer_is_fact_checked(self):
         found, _ = tools("k", FakeInternet(tavily_answer=False), service="tavily")
