@@ -53,6 +53,33 @@ To open a folder or file, call open_file_or_website with its path or just its na
 To delete, call move_to_trash with the full path or just the name the user said. Only to close open folders, close the app "Files"."""
 
 
+WEB_PROMPT = """
+You can search the internet with web_search. Use it for news, weather, prices, sports, recent events, or when the user says search, look up or google. Never guess current facts.
+Answer from the search results in 1 to 2 plain sentences and say which website it came from (e.g. "according to bbc.com"). If the results do not answer the question, say so honestly.
+Then ask "Shall I read more{sir}?". If the user says yes, call read_web_page with the result number and give the main points in at most 3 sentences. Never read out web addresses."""
+
+# "Search the web for X", "google X", "look up X online": searched straight away,
+# so a small brain can't forget to search. The brain then answers from the results.
+SEARCH_COMMAND = re.compile(
+    r"^\W*(?:(?:hey|hi|ok|okay|so|please|achoose|jarvis|can you|could you|would you)\W+)*"
+    r"(?:"
+    r"(?:search|look)\s+(?:on\s+)?(?:the\s+)?(?:web|internet|online|google)\s+(?:for|about)\s+(?P<q1>.+?)"
+    r"|google\s+(?:for\s+)?(?P<q2>.+?)"
+    r"|(?:search|look)\s+(?:up\s+|for\s+)?(?P<q3>.+?)\s+(?:online|on\s+(?:the\s+)?(?:web|internet|google))"
+    r")(?:\s+(?:please|for me|sir))*\W*$",
+    re.IGNORECASE,
+)
+
+
+def search_command(text: str) -> str | None:
+    """The search words if the text plainly asks for a web search."""
+    m = SEARCH_COMMAND.search(text.strip())
+    if not m:
+        return None
+    query = next(g for g in (m.group("q1"), m.group("q2"), m.group("q3")) if g)
+    return query.strip(" .,?!") or None
+
+
 VOICE_PROMPT = """
 Your answers are SPOKEN aloud: use at most 3 short sentences, no lists, no markdown, no file paths."""
 
@@ -120,11 +147,13 @@ def folder_question(text: str) -> dict | None:
 
 
 def build_system_prompt(
-    memory_folders: str = "", call_user: str = "", voice: bool = False, computer: bool = False
+    memory_folders: str = "", call_user: str = "", voice: bool = False, computer: bool = False, web: bool = False
 ) -> str:
     extra = MEMORY_PROMPT.format(folders=memory_folders) if memory_folders else ""
     if computer:
         extra += COMPUTER_PROMPT
+    if web:
+        extra += WEB_PROMPT.replace("{sir}", f", {call_user}" if call_user else "")
     if call_user:
         extra += f"\nYou have the calm, polite, formal manner of a British butler. Address the user as '{call_user}' now and then. Never invent facts, times, places or offers: say only what you know or what a tool returned."
     if voice:
@@ -225,6 +254,12 @@ class Agent:
                 self.history.append(Message("assistant", "(The result above was shown to the user.)"))
                 # "How many ...?" gets just the number, not the whole list.
                 return result.splitlines()[0] if count_only and look["only"] else result
+        query = search_command(text) if self.tools.get("web_search") else None
+        if query:
+            call = ToolCall("web_search", {"query": query})
+            self.history.append(Message("assistant", "", tool_calls=[call]))
+            result, _ = self._run_tool(call)
+            self.history.append(Message("tool", result, tool_name=call.name))
         if TIME_QUESTION.search(text) and self.tools.get("get_current_time"):
             call = ToolCall("get_current_time", {})
             self.history.append(Message("assistant", "", tool_calls=[call]))
@@ -304,7 +339,8 @@ class Agent:
 
     def _messages(self) -> list[Message]:
         computer = self.tools.get("open_app") is not None
-        system = build_system_prompt(self.memory_folders, self.call_user, self.voice, computer)
+        web = self.tools.get("web_search") is not None
+        system = build_system_prompt(self.memory_folders, self.call_user, self.voice, computer, web)
         return [Message("system", system), *self.history]
 
     def _trim_history(self) -> None:

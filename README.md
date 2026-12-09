@@ -27,6 +27,7 @@ achoose/
     builtin.py    time, list folder, read file, save note
     computer.py   open/close apps, open files/websites, move to Trash, lock, sleep, shut down, restart
     memory_tool.py  search_my_files (search inside indexed folders)
+    web.py        web_search and read_web_page (Ollama web search, Wikipedia backup)
   memory/       private search index over folders you choose
     extract.py    text out of txt/code/html/pdf/docx/pptx, cut into pieces
     store.py      SQLite file with a word index + meaning fingerprints
@@ -156,6 +157,24 @@ Things you can ask (typed or spoken):
 Achoose never runs a command the brain made up: apps are started only from the installed app list,
 files only go to the Trash (never deleted for good), and only inside your home folder. Your main folders
 (Documents, Downloads, ...), hidden settings folders and Achoose's own folders are refused.
+
+## Web search
+
+Ask "search the web for the weather in Dushanbe tomorrow", "google the dollar rate", or just
+"who won the match last night?". Achoose searches, answers in 1 to 2 sentences, names the website,
+and asks "Shall I read more, sir?". Say yes and it reads the first page and gives the main points.
+Searching only reads, so it never asks first.
+
+Where results come from:
+
+1. **Ollama web search** (main): make a free account at ollama.com, create a key at
+   <https://ollama.com/settings/keys>, and put it in `~/.config/achoose/config.toml`:
+   `ollama_api_key = "..."`. The key is like a password: keep that file private.
+2. **Wikipedia** (backup, no account): used when there is no key or Ollama's service can't be reached.
+   Good for "who is / what is", not for news, weather or prices.
+
+Only your search words (or a page address) leave the laptop. Achoose uses official search services
+only; it never scrapes search engines or gets around CAPTCHAs.
 
 ### When Achoose mishears you
 

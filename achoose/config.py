@@ -64,6 +64,11 @@ class Config:
     call_user: str = "sir"  # how Achoose addresses you; "" for nothing
     input_device: str = ""  # microphone number or name part; "" = system default (see --voice-check)
 
+    # Web search (web_search tool). Free key from https://ollama.com/settings/keys
+    # (needs a free Ollama account). Without a key, Achoose searches Wikipedia only.
+    ollama_api_key: str = ""
+    web_results: int = 4  # results read per search; more = slower answers
+
     # How many past messages to keep in the conversation (keeps it fast)
     history_messages: int = 20
 
@@ -79,6 +84,7 @@ class Config:
 _ENV = {
     "ACHOOSE_MODEL": "model",
     "ACHOOSE_OLLAMA_HOST": "ollama_host",
+    "OLLAMA_API_KEY": "ollama_api_key",
 }
 
 

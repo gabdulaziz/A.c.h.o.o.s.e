@@ -51,6 +51,13 @@ wake_threshold = 0.5               # higher = fewer false wake-ups, but may miss
 call_user = "sir"                  # how Achoose addresses you; "" for nothing
 input_device = ""                  # microphone number or name part, "" = default (see --voice-check)
 
+# Web search. Make a free Ollama account, then create a key at
+# https://ollama.com/settings/keys and paste it between the quotes.
+# Keep this file private: the key is like a password.
+# Without a key, Achoose can only look things up on Wikipedia (no news or weather).
+ollama_api_key = ""
+web_results = 4                    # results read per search; more = slower answers
+
 # How many past messages Achoose remembers within one chat
 history_messages = 20
 
