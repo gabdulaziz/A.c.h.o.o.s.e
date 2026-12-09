@@ -171,13 +171,21 @@ Speed: when Achoose starts, the brain reads its instructions once in the backgro
 a laptop). Ollama keeps that reading, so each question afterwards only costs its new words. Type `/stats`
 after an answer to see how long reading and writing took.
 
-Where results come from:
+Where results come from (`search_service` in the settings):
 
-1. **Ollama web search** (main): make a free account at ollama.com, create a key at
-   <https://ollama.com/settings/keys>, and put it in `~/.config/achoose/config.toml`
-   (make the folder first with `mkdir -p ~/.config/achoose`): `ollama_api_key = "..."`. The key is like a password: keep that file private.
-2. **Wikipedia** (backup, no account): used when there is no key or Ollama's service can't be reached.
-   Good for "who is / what is", not for news, weather or prices.
+1. **Tavily** (default): a search service made for AI assistants. Free key at <https://app.tavily.com>
+   (1,000 searches a month, no credit card). Put it in `~/.config/achoose/config.toml`
+   (make the folder first with `mkdir -p ~/.config/achoose`): `tavily_api_key = "tvly-..."`.
+   Without a key it still works, but slower and with a small limit.
+   Tavily also sends a short ready-made answer, which Achoose speaks directly (a few seconds instead of
+   half a minute). If there is none, your local brain writes the answer from the results.
+   `web_ready_answers = false` makes the local brain write every answer.
+2. **Ollama web search** (`search_service = "ollama"`, `ollama_api_key`): needs paid Ollama credits.
+3. **Wikipedia** (backup, no account): used when the main service fails. Good for "who is / what is",
+   not for news, weather or prices.
+
+"President of Tajikistan, Tanzania and Pakistan" becomes one search per country. When the local brain
+writes an answer, Achoose checks every name in it against the search results and says so if one isn't there.
 
 Only your search words (or a page address) leave the laptop. Achoose uses official search services
 only; it never scrapes search engines or gets around CAPTCHAs.

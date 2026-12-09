@@ -1,12 +1,18 @@
 """Web search: look things up on the internet and read web pages.
 
-Where results come from:
-  * Ollama web search (main). An official search service from the makers of
-    Ollama. Needs a free Ollama account and an API key, put in the settings
-    as `ollama_api_key` (or the OLLAMA_API_KEY environment variable).
-  * Wikipedia (backup). Free, no account. Used when there is no key, or when
-    Ollama's service can't be reached. Good for "who is / what is" questions,
-    not for news, weather or prices.
+Where results come from (setting `search_service`):
+  * "tavily" (default): Tavily, a search service made for AI assistants. Free:
+    1,000 searches a month with a free key (`tavily_api_key`, no credit card),
+    or a slower, rate-limited mode with no account at all. It also sends a
+    short ready-made answer, which Achoose speaks directly (fast). Turn that
+    off with `web_ready_answers = false` to have the local brain write every answer.
+  * "ollama": Ollama web search (`ollama_api_key`). Needs paid Ollama credits
+    since August 2026 (a free account gets "error 402").
+  * Wikipedia (backup, and "wikipedia" to use only it). Free, no account.
+    Good for "who is / what is", not for news, weather or prices.
+
+"President of Tajikistan, Tanzania and Pakistan" is split into one search
+per country, so each part gets its own results.
 
 Both are official services meant for programs. Achoose never scrapes search
 engines and never tries to get around CAPTCHAs or anti-bot checks.
@@ -23,12 +29,15 @@ import re
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from html.parser import HTMLParser
 from typing import Any, Callable
 
 from ..config import Config
 from .base import Tool, ToolError
 
+TAVILY_SEARCH_URL = "https://api.tavily.com/search"
+TAVILY_EXTRACT_URL = "https://api.tavily.com/extract"
 OLLAMA_SEARCH_URL = "https://ollama.com/api/web_search"
 OLLAMA_FETCH_URL = "https://ollama.com/api/web_fetch"
 WIKIPEDIA_API = "https://en.wikipedia.org/w/api.php"
@@ -36,6 +45,8 @@ USER_AGENT = "Achoose/0.1 (private desktop assistant)"
 TIMEOUT_SECONDS = 15
 SNIPPET_CHARS = 300  # per search result; the brain must read all of them (slow on a laptop)
 PAGE_CHARS = 2500  # longest piece of a web page handed to the brain
+ANSWER_CHARS = 400  # longest ready answer spoken (about 3 sentences)
+MAX_PARTS = 4  # "A, B, C and D" at most; longer lists are searched as one
 
 # Does an HTTP request: (url, json body or None for GET, headers) -> decoded JSON or text.
 # Tests swap this for a fake, so they never touch the internet.
@@ -55,11 +66,14 @@ def http_fetch(url: str, body: dict[str, Any] | None, headers: dict[str, str]) -
             raw = response.read(2_000_000)
             kind = response.headers.get("Content-Type", "")
     except urllib.error.HTTPError as err:
+        reason = _error_reason(err)
         if err.code in (401, 403):
-            raise ToolError(f"The web service refused the request (error {err.code}). Check the API key.") from err
-        if err.code == 429:
-            raise ToolError("The web service says too many searches for now. Try again later.") from err
-        raise ToolError(f"The web service answered with error {err.code}.") from err
+            raise ToolError(f"The web service refused the request (error {err.code}{reason}). Check the API key.") from err
+        if err.code == 402:
+            raise ToolError(f"The web service wants payment (error 402{reason}): the account has no search credits left.") from err
+        if err.code in (429, 432, 433):
+            raise ToolError(f"The web service's free limit is used up for now (error {err.code}{reason}).") from err
+        raise ToolError(f"The web service answered with error {err.code}{reason}.") from err
     except (urllib.error.URLError, TimeoutError, OSError) as err:
         raise ToolError("Could not reach the internet. Is the laptop online?") from err
     text = raw.decode("utf-8", errors="replace")
@@ -69,6 +83,56 @@ def http_fetch(url: str, body: dict[str, Any] | None, headers: dict[str, str]) -
         except ValueError:
             pass
     return text
+
+
+def _error_reason(err: urllib.error.HTTPError) -> str:
+    """The service's own explanation of an error, shortened: ': no credits left'."""
+    try:
+        body = err.read(2000).decode("utf-8", errors="replace")
+    except Exception:  # noqa: BLE001
+        return ""
+    try:
+        data = json.loads(body)
+        if isinstance(data, dict):
+            body = data.get("detail") or data.get("error") or data.get("message") or body
+            if isinstance(body, dict):
+                body = body.get("error") or body.get("message") or json.dumps(body)
+    except ValueError:
+        pass
+    body = " ".join(str(body).split())
+    return f": {body[:160]}" if body else ""
+
+
+# "who is the current president of Tajikistan, Tanzania and Pakistan"
+#  -> head "who is the current president of", items Tajikistan / Tanzania / Pakistan
+_LIST_QUESTION = re.compile(
+    r"^(?P<head>.*?\b(?:of|in|for|at)\s+)(?P<items>[^,]+?(?:\s*,\s*[^,]+?)*,?\s+(?:and|&)\s+[^,]+?)"
+    r"(?P<tail>\s+(?:today|tomorrow|now|right now|this week|this year))?\s*\??$",
+    re.IGNORECASE,
+)
+
+
+def split_question(query: str) -> list[str]:
+    """One search per item of a list ("A, B and C"); otherwise the query itself."""
+    m = _LIST_QUESTION.match(query.strip())
+    if not m:
+        return [query]
+    items = [i.strip() for i in re.split(r"\s*,\s*(?:and\s+|&\s+)?|\s+(?:and|&)\s+", m.group("items")) if i.strip()]
+    if not 2 <= len(items) <= MAX_PARTS or any(len(i.split()) > 3 for i in items):
+        return [query]
+    tail = m.group("tail") or ""
+    return [f"{m.group('head')}{item}{tail}".strip() for item in items]
+
+
+def _sentences(text: str, limit: int) -> str:
+    """Whole sentences up to `limit` characters (at least the first one)."""
+    text = _clean(text, 5000)
+    out = ""
+    for sentence in re.split(r"(?<=[.!?])\s+", text):
+        if out and len(out) + len(sentence) + 1 > limit:
+            break
+        out = f"{out} {sentence}".strip()
+    return out if len(out) <= limit + 200 else _clean(out, limit)
 
 
 def _clean(text: str, limit: int) -> str:
@@ -122,20 +186,41 @@ def page_text(page: str) -> tuple[str, str]:
 
 
 def web_tools(config: Config, fetch: Fetch = http_fetch) -> list[Tool]:
-    key = (config.ollama_api_key or "").strip()
-    auth = {"Authorization": f"Bearer {key}"} if key else {}
+    service = (config.search_service or "tavily").strip().lower()
+    tavily_key = (config.tavily_api_key or "").strip()
+    ollama_key = (config.ollama_api_key or "").strip()
+    if service == "ollama" and not ollama_key:
+        service = "wikipedia"
+    tavily_auth = {"Authorization": f"Bearer {tavily_key}"} if tavily_key else {"X-Tavily-Access-Mode": "keyless"}
+    ollama_auth = {"Authorization": f"Bearer {ollama_key}"} if ollama_key else {}
     last: list[dict[str, str]] = []  # results of the last search, so "read number 2" works
 
-    def ollama_search(query: str) -> list[dict[str, str]]:
-        data = fetch(OLLAMA_SEARCH_URL, {"query": query, "max_results": config.web_results}, auth)
+    def tavily_search(query: str) -> tuple[list[dict[str, str]], str]:
+        body = {
+            "query": query,
+            "max_results": config.web_results,
+            "search_depth": "basic",
+            "include_answer": "basic" if config.web_ready_answers else False,
+        }
+        data = fetch(TAVILY_SEARCH_URL, body, tavily_auth)
+        if not isinstance(data, dict):
+            raise ToolError("The search service sent an answer Achoose doesn't understand.")
+        results = [
+            {"title": r.get("title", ""), "url": r.get("url", ""), "text": r.get("content", "")}
+            for r in data.get("results") or []
+        ]
+        return results, (data.get("answer") or "") if config.web_ready_answers else ""
+
+    def ollama_search(query: str) -> tuple[list[dict[str, str]], str]:
+        data = fetch(OLLAMA_SEARCH_URL, {"query": query, "max_results": config.web_results}, ollama_auth)
         if not isinstance(data, dict):
             raise ToolError("The search service sent an answer Achoose doesn't understand.")
         return [
             {"title": r.get("title", ""), "url": r.get("url", ""), "text": r.get("content", "")}
             for r in data.get("results") or []
-        ]
+        ], ""
 
-    def wikipedia_search(query: str) -> list[dict[str, str]]:
+    def wikipedia_search(query: str) -> tuple[list[dict[str, str]], str]:
         params = {
             "action": "query",
             "format": "json",
@@ -156,32 +241,51 @@ def web_tools(config: Config, fetch: Fetch = http_fetch) -> list[Tool]:
         return [
             {"title": p.get("title", ""), "url": p.get("fullurl", ""), "text": p.get("extract", "")}
             for p in pages
-        ]
+        ], ""
+
+    main_search = {"tavily": tavily_search, "ollama": ollama_search}.get(service)
+
+    def search_one(query: str) -> tuple[list[dict[str, str]], str, str]:
+        """(results, ready answer, note) for one query, falling back to Wikipedia."""
+        if main_search is not None:
+            try:
+                results, answer = main_search(query)
+                return results, answer, ""
+            except ToolError as err:
+                results, _ = wikipedia_search(query)
+                return results, "", f"(Web search failed: {err} These results are from Wikipedia instead.)"
+        results, _ = wikipedia_search(query)
+        return results, "", "(Searching Wikipedia only: no news, weather or prices.)"
 
     def web_search(query: str) -> str:
-        query = " ".join((query or "").split())
+        query = " ".join((query or "").split()).strip(" ?")
         if not query:
             raise ToolError("No search words given.")
-        source, note = "the web", ""
-        results: list[dict[str, str]] = []
-        if key:
-            try:
-                results = ollama_search(query)
-            except ToolError as err:
-                note = f"(Web search failed: {err} These results are from Wikipedia instead.)\n"
-        if not key or note:
-            results = wikipedia_search(query)
-            source = "Wikipedia"
-            if not key:
-                note = "(No web search key is set, so these results are from Wikipedia only: no news, weather or prices.)\n"
-        results = [r for r in results if r["url"] or r["text"]]
-        last[:] = results
-        if not results:
-            return f"{note}Nothing was found on {source} for '{query}'."
-        parts = [f"{note}Search results for '{query}':"]
-        for n, r in enumerate(results, 1):
-            parts.append(f"[{n}] {_clean(r['title'], 120)} ({site_name(r['url'])})\n{r['url']}\n{_clean(r['text'], SNIPPET_CHARS)}")
-        return "\n\n".join(parts)
+        parts = split_question(query)
+        if len(parts) > 1:
+            with ThreadPoolExecutor(max_workers=len(parts)) as pool:
+                found = list(pool.map(search_one, parts))
+        else:
+            found = [search_one(query)]
+        last.clear()
+        sections = []
+        notes = sorted({note for _, _, note in found if note})
+        for part, (results, answer, _) in zip(parts, found):
+            results = [r for r in results if r["url"] or r["text"]]
+            lines = [f"Search results for '{part}':"]
+            if answer:
+                site = site_name(results[0]["url"]) if results else ""
+                lines.append(f"Ready answer: {_sentences(answer, ANSWER_CHARS)}" + (f" [{site}]" if site else ""))
+            if not results:
+                lines.append("Nothing was found.")
+            for r in results:
+                last.append(r)
+                lines.append(
+                    f"[{len(last)}] {_clean(r['title'], 120)} ({site_name(r['url'])})\n{r['url']}\n"
+                    f"{_clean(r['text'], SNIPPET_CHARS)}"
+                )
+            sections.append("\n".join(lines))
+        return "\n\n".join([*notes, *sections])
 
     def read_web_page(page: str) -> str:
         target = (page or "").strip().strip("[]#")
@@ -198,13 +302,17 @@ def web_tools(config: Config, fetch: Fetch = http_fetch) -> list[Tool]:
             else:
                 raise ToolError("Give a web address (https://...) or the number of a search result.")
         title, text = "", ""
-        if key:
-            try:
-                data = fetch(OLLAMA_FETCH_URL, {"url": target}, auth)
+        try:
+            if service == "tavily":
+                data = fetch(TAVILY_EXTRACT_URL, {"urls": [target]}, tavily_auth)
+                found = (data.get("results") or []) if isinstance(data, dict) else []
+                text = (found[0].get("raw_content") or "") if found else ""
+            elif service == "ollama":
+                data = fetch(OLLAMA_FETCH_URL, {"url": target}, ollama_auth)
                 if isinstance(data, dict):
                     title, text = data.get("title", ""), data.get("content", "")
-            except ToolError:
-                text = ""
+        except ToolError:
+            text = ""
         if not text:
             data = fetch(target, None, {"Accept": "text/html,text/plain"})
             if not isinstance(data, str):

@@ -4,11 +4,19 @@ from __future__ import annotations
 
 import unittest
 
-from achoose.agent import Agent, build_system_prompt, current_fact_question, search_command
+from achoose.agent import Agent, build_system_prompt, current_fact_question, ready_answer, search_command, unsupported_names
 from achoose.brain import BrainReply
 from achoose.config import Config
 from achoose.tools import Risk, ToolError, ToolRegistry, web_tools
-from achoose.tools.web import OLLAMA_FETCH_URL, OLLAMA_SEARCH_URL, WIKIPEDIA_API, page_text
+from achoose.tools.web import (
+    OLLAMA_FETCH_URL,
+    OLLAMA_SEARCH_URL,
+    TAVILY_EXTRACT_URL,
+    TAVILY_SEARCH_URL,
+    WIKIPEDIA_API,
+    page_text,
+    split_question,
+)
 
 from .test_agent import ScriptedBrain, call
 
@@ -28,15 +36,40 @@ WIKI_RESULTS = {
 }
 
 
+PRESIDENTS = {
+    "Tajikistan": ("Emomali Rahmon is the President of Tajikistan.", "https://en.wikipedia.org/wiki/Emomali_Rahmon"),
+    "Tanzania": ("Samia Suluhu Hassan is the President of Tanzania.", "https://www.state.go.tz/president"),
+    "Pakistan": ("Asif Ali Zardari is the President of Pakistan.", "https://www.dawn.com/news/zardari"),
+}
+
+
 class FakeInternet:
-    def __init__(self, ollama=OLLAMA_RESULTS, ollama_error: str = "", pages: dict | None = None) -> None:
+    def __init__(self, ollama=OLLAMA_RESULTS, ollama_error: str = "", pages: dict | None = None,
+                 tavily_answer: bool = True, tavily_error: str = "") -> None:
         self.calls: list[tuple[str, dict | None, dict]] = []
         self.ollama = ollama
         self.ollama_error = ollama_error
         self.pages = pages or {}
+        self.tavily_answer = tavily_answer
+        self.tavily_error = tavily_error
 
     def __call__(self, url, body, headers):
         self.calls.append((url, body, headers))
+        if url == TAVILY_SEARCH_URL:
+            if self.tavily_error:
+                raise ToolError(self.tavily_error)
+            for country, (answer, link) in PRESIDENTS.items():
+                if country in body["query"]:
+                    out = {"results": [{"title": f"President of {country}", "url": link, "content": answer}]}
+                    break
+            else:
+                out = {"results": [{"title": r["title"], "url": r["url"], "content": r["content"]} for r in OLLAMA_RESULTS["results"]]}
+                answer = "Tomorrow in Dushanbe will be sunny, around 12 °C."
+            if self.tavily_answer and body.get("include_answer"):
+                out["answer"] = answer
+            return out
+        if url == TAVILY_EXTRACT_URL:
+            return {"results": [{"url": body["urls"][0], "raw_content": "Tomorrow: sunny and 12 degrees."}]}
         if url.startswith("https://ollama.com/"):
             if self.ollama_error:
                 raise ToolError(self.ollama_error)
@@ -50,9 +83,11 @@ class FakeInternet:
         raise ToolError("Could not reach the internet. Is the laptop online?")
 
 
-def tools(key: str = "", net: FakeInternet | None = None):
+def tools(key: str = "", net: FakeInternet | None = None, service: str = "ollama", **settings):
+    """Web tools on a fake internet. The older tests use the Ollama service."""
     net = net or FakeInternet()
-    found = {t.name: t for t in web_tools(Config(ollama_api_key=key), fetch=net)}
+    config = Config(search_service=service, ollama_api_key=key, tavily_api_key=key if service == "tavily" else "", **settings)
+    found = {t.name: t for t in web_tools(config, fetch=net)}
     return found, net
 
 
@@ -79,7 +114,7 @@ class WebToolTests(unittest.TestCase):
         result = found["web_search"].run(query="Dushanbe")
         self.assertTrue(net.calls[0][0].startswith(WIKIPEDIA_API))
         self.assertIn("gsrsearch=Dushanbe", net.calls[0][0])
-        self.assertIn("No web search key", result)
+        self.assertIn("Wikipedia only", result)
         self.assertLess(result.index("Dushanbe (en.wikipedia.org)"), result.index("Tajikistan (en.wikipedia.org)"))
 
     def test_ollama_failure_falls_back_to_wikipedia(self):
@@ -92,6 +127,64 @@ class WebToolTests(unittest.TestCase):
     def test_nothing_found(self):
         found, _ = tools("abc", FakeInternet(ollama={"results": []}))
         self.assertIn("Nothing was found", found["web_search"].run(query="zzqqxx"))
+
+    def test_split_list_questions(self):
+        self.assertEqual(
+            split_question("who is the current president of Tajikistan, Tanzania and Pakistan"),
+            [f"who is the current president of {c}" for c in ("Tajikistan", "Tanzania", "Pakistan")],
+        )
+        self.assertEqual(split_question("weather in London and Paris tomorrow"),
+                         ["weather in London tomorrow", "weather in Paris tomorrow"])
+        for same in ("latest news", "price of the House of Lords and Commons debate tickets today in the UK",
+                     "what is the capital of France"):
+            self.assertEqual(split_question(same), [same])
+
+    def test_tavily_with_key(self):
+        found, net = tools("tvly-1", service="tavily")
+        result = found["web_search"].run(query="who is the current president of Tajikistan, Tanzania and Pakistan?")
+        self.assertEqual(len(net.calls), 3)  # one search per country
+        for url, body, headers in net.calls:
+            self.assertEqual(url, TAVILY_SEARCH_URL)
+            self.assertEqual(headers, {"Authorization": "Bearer tvly-1"})
+            self.assertEqual(body["include_answer"], "basic")
+        self.assertIn("Ready answer: Asif Ali Zardari is the President of Pakistan. [dawn.com]", result)
+        self.assertIn("[3] President of Pakistan (dawn.com)", result)
+
+    def test_tavily_without_key_is_keyless(self):
+        found, net = tools("", service="tavily")
+        found["web_search"].run(query="weather Dushanbe")
+        self.assertEqual(net.calls[0][2], {"X-Tavily-Access-Mode": "keyless"})
+
+    def test_tavily_ready_answers_can_be_turned_off(self):
+        found, net = tools("k", service="tavily", web_ready_answers=False)
+        result = found["web_search"].run(query="weather Dushanbe")
+        self.assertFalse(net.calls[0][1]["include_answer"])
+        self.assertNotIn("Ready answer", result)
+
+    def test_tavily_limit_falls_back_to_wikipedia(self):
+        found, _ = tools("k", FakeInternet(tavily_error="The web service's free limit is used up for now (error 432)."), service="tavily")
+        result = found["web_search"].run(query="Dushanbe")
+        self.assertIn("free limit is used up", result)
+        self.assertIn("Capital of Tajikistan.", result)
+
+    def test_tavily_read_more_uses_extract(self):
+        found, net = tools("k", service="tavily")
+        found["web_search"].run(query="weather Dushanbe")
+        self.assertIn("sunny and 12 degrees", found["read_web_page"].run(page="1"))
+        self.assertEqual(net.calls[-1][0], TAVILY_EXTRACT_URL)
+
+    def test_http_error_shows_the_reason(self):
+        import io
+        import urllib.error
+        from unittest import mock
+
+        from achoose.tools.web import http_fetch
+
+        err = urllib.error.HTTPError(OLLAMA_SEARCH_URL, 402, "Payment Required", {}, io.BytesIO(b'{"error": "no credits left"}'))
+        with mock.patch("urllib.request.urlopen", side_effect=err):
+            with self.assertRaises(ToolError) as caught:
+                http_fetch(OLLAMA_SEARCH_URL, {"query": "x"}, {})
+        self.assertIn("error 402: no credits left", str(caught.exception))
 
     def test_long_snippets_are_cut(self):
         long = {"results": [{"title": "t", "url": "https://a.com", "content": "word " * 500}]}
@@ -191,7 +284,55 @@ class CurrentFactTests(unittest.TestCase):
             self.assertIsNone(current_fact_question(text), text)
 
 
+class FactCheckTests(unittest.TestCase):
+    EVIDENCE = "\n".join(answer for answer, _ in PRESIDENTS.values())
+
+    def test_made_up_names_are_caught(self):
+        answer = ("As of the latest information from Wikipedia, the current president of Tajikistan is Emomali Rahmon, "
+                  "of Tanzania is Yoweri Museveni, and of Pakistan is Arif Alvi. Shall I read more, sir?")
+        self.assertEqual(unsupported_names(answer, self.EVIDENCE), ["Yoweri Museveni", "Arif Alvi"])
+
+    def test_true_answer_passes(self):
+        answer = ("According to dawn.com, Pakistan's president is Asif Ali Zardari, Tanzania's is Samia Suluhu Hassan "
+                  "and Tajikistan's is Emomali Rahmon. Shall I read more, sir?")
+        self.assertEqual(unsupported_names(answer, self.EVIDENCE), [])
+
+    def test_sentence_starts_are_not_names(self):
+        self.assertEqual(unsupported_names("Unfortunately, I could not find it. Sadly so.", "nothing"), [])
+
+    def test_ready_answer(self):
+        result = "Search results for 'x':\nReady answer: It will be sunny. [weather.com]\n[1] ..."
+        self.assertEqual(ready_answer([result], "sir"), "It will be sunny. (Source: weather.com.) Shall I read more, sir?")
+        self.assertIsNone(ready_answer(["Search results for 'x':\n[1] no answer here"], "sir"))
+
+
 class AgentWebTests(unittest.TestCase):
+    def test_ready_answers_skip_the_brain(self):
+        found, net = tools("k", service="tavily")
+        brain = ScriptedBrain([])  # any brain call would fail
+        agent = Agent(brain, ToolRegistry(list(found.values())), call_user="sir")
+        answer = agent.ask("who is the current president of Tajikistan, Tanzania and Pakistan")
+        self.assertEqual(brain.seen, [])
+        self.assertIn("Emomali Rahmon", answer)
+        self.assertIn("Samia Suluhu Hassan", answer)
+        self.assertIn("Asif Ali Zardari", answer)
+        self.assertTrue(answer.endswith("Shall I read more, sir?"))
+
+    def test_brain_answer_is_fact_checked(self):
+        found, _ = tools("k", FakeInternet(tavily_answer=False), service="tavily")
+        brain = ScriptedBrain([BrainReply("Pakistan's president is Arif Alvi, according to dawn.com.")])
+        agent = Agent(brain, ToolRegistry(list(found.values())), call_user="sir")
+        answer = agent.ask("who is the current president of Pakistan?")
+        self.assertIn("I could not confirm Arif Alvi in the search results", answer)
+        self.assertIn("Only facts written in these results".lower(), [m for m in brain.seen[0] if m.role == "tool"][0].content.lower())
+
+    def test_brain_called_search_also_uses_ready_answer(self):
+        found, _ = tools("k", service="tavily")
+        brain = ScriptedBrain([call("web_search", query="weather Dushanbe tomorrow")])
+        agent = Agent(brain, ToolRegistry(list(found.values())), call_user="sir")
+        answer = agent.ask("will I need an umbrella in Dushanbe?")
+        self.assertIn("sunny", answer)
+        self.assertEqual(len(brain.seen), 1)
     def test_current_fact_searches_even_if_brain_would_not(self):
         found, net = tools("abc")
         brain = ScriptedBrain([BrainReply("Dushanbe will be sunny, according to weather.com. Shall I read more, sir?")])
@@ -199,7 +340,7 @@ class AgentWebTests(unittest.TestCase):
         agent.ask("what's the weather in Dushanbe tomorrow?")
         self.assertEqual(net.calls[0][0], OLLAMA_SEARCH_URL)
         tool_msg = [m for m in brain.seen[0] if m.role == "tool"][0].content
-        self.assertIn("Answer from these results only", tool_msg)
+        self.assertIn("ONLY facts written in these results", tool_msg)
         self.assertIn("knowledge stops in 2024", brain.seen[0][0].content)
 
     def test_yes_after_offer_reads_first_result_in_code(self):
